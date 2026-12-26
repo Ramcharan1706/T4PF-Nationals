@@ -8,7 +8,7 @@ from app.models import Role, User
 from app.repository import repository
 
 
-async def current_user(authorization: str | None = Header(default=None), x_demo_role: str | None = Header(default=None)) -> User:
+def current_user(authorization: str | None = Header(default=None), x_demo_role: str | None = Header(default=None)) -> User:
     # Test-only compatibility: automated tests may opt into the in-memory fixture.
     if settings.demo_mode and not authorization:
         role = Role(x_demo_role) if x_demo_role in {r.value for r in Role} else Role.therapist
@@ -25,7 +25,7 @@ async def current_user(authorization: str | None = Header(default=None), x_demo_
         user_id = decode_access_token(token)
     except ValueError as exc:
         raise HTTPException(status_code=401, detail="Invalid or expired access token") from exc
-    user = next((u for u in repository.users() if u.id == user_id), None)
+    user = repository.get_user(user_id)
     if not user:
         raise HTTPException(status_code=403, detail="Authenticated user is not provisioned")
     return user

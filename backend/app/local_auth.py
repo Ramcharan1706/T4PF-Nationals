@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import jwt
 
@@ -10,6 +10,7 @@ from app.models import User
 def create_access_token(user: User) -> str:
     now = datetime.now(timezone.utc)
     payload = {
+        "typ": "access",
         "sub": str(user.id),
         "email": user.email,
         "role": user.role.value,
@@ -21,7 +22,9 @@ def create_access_token(user: User) -> str:
 
 def decode_access_token(token: str) -> UUID:
     try:
-        payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"], options={"require": ["exp", "iat", "sub", "typ"]})
+        if payload.get("typ") != "access":
+            raise ValueError("Invalid access token type")
         return UUID(str(payload["sub"]))
     except (jwt.InvalidTokenError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("Invalid or expired access token") from exc
@@ -48,10 +51,12 @@ def decode_realtime_ticket(token: str) -> UUID:
         raise ValueError("Invalid or expired realtime ticket") from exc
 
 
-def create_scoring_token(*, child_id: UUID, session_id: UUID, word: str, target_sound: str, word_position: str = "Initial", score: float, transcription: str | None, provider: str, audio_path: str | None = None) -> str:
+def create_scoring_token(*, actor_id: UUID, child_id: UUID, session_id: UUID, word: str, target_sound: str, word_position: str = "Initial", score: float, transcription: str | None, provider: str, audio_path: str | None = None) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "typ": "speech-score",
+        "jti": str(uuid4()),
+        "sub": str(actor_id),
         "child_id": str(child_id),
         "session_id": str(session_id),
         "word": word.casefold(),
@@ -69,9 +74,11 @@ def create_scoring_token(*, child_id: UUID, session_id: UUID, word: str, target_
 
 def decode_scoring_token(token: str) -> dict:
     try:
-        payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"], options={"require": ["exp", "iat", "sub", "jti", "typ"]})
         if payload.get("typ") != "speech-score":
             raise ValueError("Invalid scoring token")
+        UUID(str(payload["jti"]))
+        UUID(str(payload["sub"]))
         return payload
-    except (jwt.InvalidTokenError, TypeError, ValueError) as exc:
+    except (jwt.InvalidTokenError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("Invalid or expired scoring token") from exc

@@ -6,4 +6,5 @@ PyJWT==2.10.1
 pytest==8.4.1
 python-multipart==0.0.20
 faster-whisper==1.2.0
-requests==2.34.2
+psycopg[binary,pool]==3.3.11
+psycopg-pool==3.3.4

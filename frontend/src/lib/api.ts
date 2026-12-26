@@ -32,14 +32,14 @@ export async function signIn(email: string, password: string): Promise<UserProfi
   return session.user;
 }
 
-export async function signUp({ name, email, password, role, username }: { name: string; email: string; password: string; role: Role; username?: string }): Promise<UserProfile> {
+export async function signUp({ name, email, password, role, username, therapistInviteCode }: { name: string; email: string; password: string; role: Role; username?: string; therapistInviteCode?: string }): Promise<UserProfile> {
   const response = await fetch(`${API_BASE}/api/auth/register`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "ngrok-skip-browser-warning": "true",
     },
-    body: JSON.stringify({ name, email, password, role, username }),
+    body: JSON.stringify({ name, email, password, role, username, therapist_invite_code: therapistInviteCode }),
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(body.detail || "Unable to create account");

@@ -19,6 +19,7 @@ export function RoleGuard({ role, children }: { role: keyof typeof allowed; chil
 
   useEffect(() => {
     let active = true;
+    let stopRealtime: (() => void) | undefined;
     const token = getAccessToken();
     if (!token) {
       clearSession();
@@ -31,8 +32,10 @@ export function RoleGuard({ role, children }: { role: keyof typeof allowed; chil
     (async () => {
       try {
         const loaded = await loadProfile(true);
+        if (!active) return;
         await loadLiveContext(loaded);
-        if (active) setProfile(loaded);
+        if (!active) return;
+        setProfile(loaded);
 
         if (loaded.role && !allowed[role].includes(loaded.role)) {
           const destination = roleDestination(loaded.role);
@@ -42,9 +45,9 @@ export function RoleGuard({ role, children }: { role: keyof typeof allowed; chil
           return;
         }
 
-        const stopRealtime = startRealtime();
-        if (active) (window as Window & { __soundBuddyStopRealtime?: () => void }).__soundBuddyStopRealtime = stopRealtime;
+        if (active) stopRealtime = startRealtime();
       } catch (err) {
+        if (!active) return;
         clearSession();
         if (active) setError(err instanceof Error ? err.message : "Unable to load your account.");
         window.location.replace("/login");
@@ -52,7 +55,7 @@ export function RoleGuard({ role, children }: { role: keyof typeof allowed; chil
         if (active) setLoading(false);
       }
     })();
-    return () => { active = false; (window as Window & { __soundBuddyStopRealtime?: () => void }).__soundBuddyStopRealtime?.(); delete (window as Window & { __soundBuddyStopRealtime?: () => void }).__soundBuddyStopRealtime; };
+    return () => { active = false; stopRealtime?.(); };
   }, [location]);
 
   useEffect(() => {

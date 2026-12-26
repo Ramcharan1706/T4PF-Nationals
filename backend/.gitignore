@@ -2,7 +2,12 @@
 __pycache__/
 .pytest_cache/
 *.pyc
-# Keep the pre-seeded competition database in the distributed build.
-# Ignore ad-hoc local database copies instead.
+# Ignore local database copies.
 data/*.tmp.db
 data/*.backup.db
+
+# Private runtime files, never commit recordings or a database.
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/audio/

@@ -1,96 +1,62 @@
-# Sound Buddy — Supabase Production Build
+# Sound Buddy — therapist-guided speech practice
 
-Sound Buddy is a therapist-guided speech-practice application with persistent storage and real-time updates. Local development can use SQLite; production configuration must use Supabase/PostgreSQL.
+Sound Buddy connects therapist-created plans, child practice, caregiver progress, private recordings, and care-team messaging.
 
 ## Architecture
 
-- `frontend/` — React + TypeScript + Vite UI
-- `backend/` — FastAPI API, business logic, Supabase Auth integration, PostgreSQL persistence and WebSocket realtime
-- `backend/data/soundbuddy.db` — local SQLite database created on first run with the word library only
-- `supabase/` — PostgreSQL schema, policies, and cloud deployment assets
+- React + TypeScript + Vite frontend (Vercel).
+- FastAPI backend (Render).
+- **Neon PostgreSQL** for application data, or legacy Supabase PostgREST; SQLite for local development.
+- Supabase Auth and private `practice-audio` Storage remain separate services when Neon is used.
+- WebSocket notifications from the API; clients re-read server data, including on reconnect.
+- Local Whisper or configured hosted transcription. The score is **transcript similarity for practice feedback, not a validated clinical phoneme assessment**. Therapist decisions remain authoritative.
 
-## Run
+## Run locally
 
-### Backend
+From repository root, install the backend dependencies and run:
 
 ```bash
 python -m pip install -r backend/requirements.txt
 python -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
 ```
 
-Run the command from the repository root. If you first change into `backend`, omit `--app-dir backend` because `app` is then on Python's import path.
-
-The backend creates/uses `backend/data/soundbuddy.db` automatically. The included database is already seeded.
-
-### Frontend
+In another terminal:
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Open `http://localhost:5173`.
+Open http://localhost:5173. SQLite automatically initializes its word and tongue-placement library, with no patient records. Create accounts and child profiles through the app. In production, new therapist accounts need a clinic-issued invitation code. A linked caregiver must grant speech-recording permission; the caregiver dashboard includes an enable/withdraw control.
 
-## Runtime data
+Never commit runtime databases, recordings, .env files, or provider credentials.
 
-Only the 30-word curriculum library is seeded. There are no runtime users,
-children, plans, attempts, notes, messages, or progress records. Create accounts
-through the application and create child accounts through therapist provisioning.
+## Neon cloud setup
 
-For an existing local database created by an earlier build, back it up first and
-run the explicit cleanup utility from the repository root:
+Read [Neon deployment and migration](neon/SETUP.md). The new repository, PostgreSQL migrations, and seed data are available without changing the frontend API URLs. **The existing Render blueprint stays on Supabase until you explicitly switch after staging and verification.** Do not switch a live deployment until existing authorized application rows and user IDs have been migrated or a new empty deployment is intended.
 
-`python backend/scripts/clean_runtime_database.py backend/data/soundbuddy.db`
+## Legacy Supabase deployment
 
-These are fictional development accounts included so the competition build works offline and without external identity configuration.
+For a Supabase database, apply `supabase/migrations/001_mvp_schema.sql` through `008_production_integrity.sql` in order and initialize the required registration organization and curriculum. Set `DATABASE_BACKEND=supabase`. Missing transaction migrations fail closed; the API will no longer silently fall back to non-atomic therapy-plan writes.
 
-## Realtime
+## Verification
 
-The browser connects to `ws://localhost:8000/ws` after login for local development.
-Production writes go through the backend's Supabase repository and clients receive
-authorized WebSocket events from the API, then re-read authoritative Supabase data.
+```bash
+cd backend
+python -m pytest -q
+cd ../frontend
+npm run typecheck
+VITE_API_URL=https://api.example.invalid npm run build
+```
 
-## Data preserved from the previous build
+PostgreSQL tests run when `TEST_DATABASE_URL` points to a disposable database whose name ends in `_test`. They apply the migration twice and exercise CRUD, consent, scope, duplicate prevention and concurrent progress updates. GitHub Actions runs backend tests using a PostgreSQL 16 service and the frontend typecheck/build.
 
-The complete 30-word curriculum library is preserved. No word-library entries are
-replaced with a smaller demo list.
+## Privacy and production notes
 
-## Speech provider
-
-Configure a validated speech provider before enabling production practice scoring.
-The provider boundary remains replaceable, and clinical progression must remain
-server-authoritative.
-
-## Production direction
-
-Set `DATABASE_BACKEND=sqlite` for local development or
-`DATABASE_BACKEND=supabase` for production. Production also requires an explicit
-strong `JWT_SECRET`, Supabase credentials, and a production CORS origin.
-
-Before deploying Render, run migrations `001_mvp_schema.sql` through
-`008_production_integrity.sql` in Supabase SQL Editor, in order. Render does not execute
-these migration files automatically.
-
-Vercel must define `VITE_API_URL` as the deployed Render URL; otherwise browser
-API requests will be sent to Vercel instead of the backend.
-
-Practice audio is private: SQLite stores it below `data/audio`, while Supabase
-uses the private `practice-audio` bucket and short-lived authorized signed URLs.
-The `002_privacy_audio_transactions.sql` migration installs consent records and
-the atomic attempt RPC; `003_storage_policies.sql` prevents public audio access.
-
-Therapists can assign and remove caregivers through the relationship endpoints,
-and authorized care-team users can record and retrieve child-data consent. The
-browser uses the backend WebSocket at `wss://<render-service>/ws` for realtime
-because the backend issues its own JWT. Never pass that custom JWT to Supabase
-Realtime, and never expose `SUPABASE_SERVICE_ROLE_KEY` or `JWT_SECRET` to the browser.
-
-## Production verification
-
-After deployment, check `/api/health/live` and `/api/health/ready` on the Render URL. The
-liveness check must not require the database; readiness must report
-`"database": "supabase"` and `"demo_mode": false`. Then verify registration,
-login, child creation, an attempt submission, and a care-team message. Public
-registration creates caregiver and therapist accounts; child and admin accounts
-must be provisioned through authorized workflows.
+- Only synthetic/in-memory demo fixtures are appropriate for demos. Never use real child data in a public repository.
+- Recording consent enables future processing and access, not automatic deletion of earlier records. A retention/deletion workflow and authorized data migration are separate operational tasks.
+- The scoring token is purpose-bound, tied to the submitting user, and single-use by assessment ID. Old login tokens issued by earlier releases will require a fresh sign-in.
+- Neon stores application metadata, not recordings. The runtime uses an application-specific database login with least privilege; API authorization controls the care circle.
+- Production requires secure JWT and service credentials, HTTPS origins, private storage, and explicit therapist invitations. An invitation code is an access gate, not independent professional verification.
+- Multi-instance WebSocket event delivery is not durable yet. Clients resync when reconnecting. Before real clinical use, add validated speech assessment, retention and privacy procedures, and a deployment/clinical review.

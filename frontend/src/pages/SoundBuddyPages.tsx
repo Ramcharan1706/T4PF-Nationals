@@ -1,7 +1,8 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Link, useLocation } from "wouter";
+import { RecordingConsentCard, useRecordingConsent } from "@/components/recording-consent";
 import { apiFetch, apiFetchForm, getStoredProfile, roleDestination, signIn, signUp, signOut } from "@/lib/api";
-import { getLiveChildren, getSelectedLiveChild, normalizeLiveChild, setLiveChildren, setSelectedLiveChild } from "@/lib/live-store";
+import { getLiveChildren, getSelectedLiveChild, normalizeLiveChild, setLiveChildren, setSelectedLiveChild, subscribeLiveData } from "@/lib/live-store";
 import {
   ArrowRight, Bell, BookOpen, CalendarDays, Check, ChevronRight,
   CircleHelp, ClipboardCheck, Ear, FileText, Heart,
@@ -133,7 +134,7 @@ function Avatar({ initials, color, size = "md" }: { initials: string; color: str
 
 
 type LiveChildShape = { id: string; name: string; age: number; mastery: number; adherence: number; slug: string; initials: string; color: string; therapist_id: string; caregiver_ids: string[]; organization_id: string; last_practice?: string | null };
-const getChildProfile = (slug?: string) => slug ? getLiveChildren().find(child => child.slug === slug) || getSelectedLiveChild() : getSelectedLiveChild();
+const getChildProfile = (slug?: string) => slug ? getLiveChildren().find(child => child.id === slug || child.slug === slug) || getSelectedLiveChild() : getSelectedLiveChild();
 const getSelectedChildFromLocation = () => {
   if (typeof window === "undefined") return "";
   return window.location.pathname.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1]?.toLowerCase() || getSelectedLiveChild()?.slug || "";
@@ -205,7 +206,7 @@ function Sidebar({ role = "therapist" }: { role?: "therapist" | "caregiver" | "c
         <select
           className="w-full rounded-xl border border-[#f9edcf]/15 bg-[#f9edcf]/[.06] px-3 py-2 text-xs font-bold text-[#f9edcf]"
           value={selectedChild.id}
-          onChange={event => { setSelectedChild(linkedChildren.find(child => child.id === event.target.value)?.slug || ""); }}
+          onChange={event => { setSelectedLiveChild(event.target.value); }}
           data-testid="select-switch-child"
         >
           {linkedChildren.map(child => <option key={child.id} value={child.id} className="text-[#203d3a]">{child.name}</option>)}
@@ -332,6 +333,7 @@ function LoginPage() {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [name, setName] = useState("");
   const [username, setUsername] = useState("");
+  const [therapistInviteCode, setTherapistInviteCode] = useState("");
   const [registrationRole, setRegistrationRole] = useState<"caregiver" | "therapist">("caregiver");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -364,7 +366,7 @@ function LoginPage() {
     setLoading(true);
     try {
       const profile = mode === "register"
-        ? await signUp({ name: name.trim(), email: email.trim(), password, role: registrationRole, username: username.trim() || undefined })
+        ? await signUp({ name: name.trim(), email: email.trim(), password, role: registrationRole, username: username.trim() || undefined, therapistInviteCode: registrationRole === "therapist" ? therapistInviteCode.trim() || undefined : undefined })
         : await signIn(email.trim(), password);
       window.location.replace(roleDestination(profile.role));
     } catch (err) {
@@ -398,7 +400,7 @@ function LoginPage() {
               Create your own Sound Buddy workspace or sign in with an existing role-based account.
             </p>
             <div className="mt-10 flex items-center gap-3 border-t border-[#fff8ec]/20 pt-5 text-xs text-[#fff8ec]/75">
-              <Check size={15} className="text-[#f8c968]" /> Live local workspace
+              <Check size={15} className="text-[#f8c968]" /> Your connected care workspace
             </div>
           </div>
         </div>
@@ -419,6 +421,7 @@ function LoginPage() {
               <label className="block"><span className="sb-kicker mb-2 block">Full name</span><input className="sb-input" type="text" value={name} onChange={event => setName(event.target.value)} /></label>
               <label className="block"><span className="sb-kicker mb-2 block">Username</span><input className="sb-input" type="text" value={username} onChange={event => setUsername(event.target.value)} placeholder="Optional - defaults to your email prefix" /></label>
               <label className="block"><span className="sb-kicker mb-2 block">Account type</span><select className="sb-input" value={registrationRole} onChange={event => setRegistrationRole(event.target.value as "caregiver" | "therapist")}><option value="caregiver">Caregiver</option><option value="therapist">Therapist</option></select></label>
+              {registrationRole === "therapist" && <label className="block"><span className="sb-kicker mb-2 block">Clinic invitation code</span><input className="sb-input" type="password" autoComplete="off" value={therapistInviteCode} onChange={event => setTherapistInviteCode(event.target.value)} placeholder="Provided by your clinic" /></label>}
             </>}
             <label className="block"><span className="sb-kicker mb-2 block">Email</span><input className="sb-input" type="email" autoComplete="email" value={email} onChange={event => setEmail(event.target.value)} /></label>
             <label className="block"><span className="sb-kicker mb-2 block">Password</span><input className="sb-input" type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} value={password} onChange={event => setPassword(event.target.value)} onKeyDown={event => { if (event.key === "Enter") submit(); }} /></label>
@@ -426,7 +429,7 @@ function LoginPage() {
           </div>
           {error && <div role="alert" className="mt-4 rounded-xl bg-[#fcede7] p-3 text-sm font-semibold text-[#a44f40]">{error}</div>}
           <button onClick={submit} disabled={loading || !email || !password || (mode === "register" && (!name || !password || !confirmPassword))} className="sb-button sb-button-primary mt-6 w-full py-3.5" data-testid="button-live-signin">{loading ? (mode === "register" ? "Creating account…" : "Signing in…") : (mode === "register" ? "Create account" : "Sign in")} <ArrowRight size={16} /></button>
-          <p className="mt-6 text-center text-[11px] leading-5 text-[#8a918c]">Accounts are stored securely in the local Sound Buddy database for this build.</p>
+          <p className="mt-6 text-center text-[11px] leading-5 text-[#8a918c]">Account access is protected by role-based permissions.</p>
         </div>
       </div>
     </div>
@@ -474,7 +477,7 @@ function TherapistDashboard() {
     {error && <div role="alert" className="mb-6 rounded-xl bg-[#fcede7] p-4 text-sm font-semibold text-[#a44f40]">{error}</div>}
     <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"><StatCard label="Active children" value={loading ? "—" : String(children.length)} hint="live caseload" color="teal" icon={Users} /><StatCard label="To review" value={loading ? "—" : String(review.length)} hint="backend priority" color="coral" icon={Ear} /><StatCard label="Avg. mastery" value={loading ? "—" : `${avg}%`} hint="current" color="gold" icon={TrendingUp} /><StatCard label="Practice rhythm" value={loading ? "—" : `${avgAdherence}%`} hint="this week" color="teal" icon={Zap} /></div>
     <div className="mt-10 grid gap-6 xl:grid-cols-[1.25fr_.75fr]"><section><div className="mb-4 flex items-end justify-between"><div><div className="sb-kicker">Your attention, in order</div><h2 className="sb-display mt-1 text-2xl font-semibold">Caseload priorities</h2></div><Link href="/app/therapist/review" className="text-xs font-bold text-[#bf5b49]">See all <ArrowRight className="ml-1 inline" size={13} /></Link></div>{review.length ? <div className="space-y-3">{review.slice(0,5).map((item, i) => <Link key={item.child.id} href={`/app/therapist/children/${item.child.slug}`} className="sb-card sb-card-lift flex items-center gap-4 p-4"><Avatar initials={item.child.initials} color={item.child.color} size="sm" /><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><strong className="text-sm">{item.child.name}</strong><span className="rounded-full bg-[#fcede7] px-2 py-1 text-[10px] font-bold text-[#bf5b49]">{item.priority}</span></div><p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">Mastery {Math.round(item.child.mastery)}% · adherence {Math.round(item.child.adherence)}%</p></div><ChevronRight size={16} /></Link>)}</div> : <div className="sb-card p-8 text-center"><Check className="mx-auto text-[#286b62]"/><p className="mt-3 text-sm font-semibold">Nothing needs review right now.</p></div>}</section>
-    <aside className="sb-card p-6"><div className="sb-kicker">Live caseload</div><h2 className="sb-display mt-1 text-2xl font-semibold">Children</h2><div className="mt-6 space-y-3">{children.slice(0,6).map(child => <Link key={child.id} href={`/app/therapist/children/${child.slug}`} onClick={() => setSelectedChild(child.slug)} className="flex items-center gap-3 rounded-xl p-2 hover:bg-[#f5f1e9]"><Avatar initials={child.initials} color={child.color} size="sm"/><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{child.name}</p><p className="text-xs text-[hsl(var(--muted-foreground))]">{Math.round(child.mastery)}% mastery</p></div><ChevronRight size={14}/></Link>)}{!children.length && !loading && <p className="text-sm text-[hsl(var(--muted-foreground))]">No children are assigned to this account.</p>}</div></aside></div>
+    <aside className="sb-card p-6"><div className="sb-kicker">Live caseload</div><h2 className="sb-display mt-1 text-2xl font-semibold">Children</h2><div className="mt-6 space-y-3">{children.slice(0,6).map(child => <Link key={child.id} href={`/app/therapist/children/${child.id}`} onClick={() => setSelectedLiveChild(child.id)} className="flex items-center gap-3 rounded-xl p-2 hover:bg-[#f5f1e9]"><Avatar initials={child.initials} color={child.color} size="sm"/><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{child.name}</p><p className="text-xs text-[hsl(var(--muted-foreground))]">{Math.round(child.mastery)}% mastery</p></div><ChevronRight size={14}/></Link>)}{!children.length && !loading && <p className="text-sm text-[hsl(var(--muted-foreground))]">No children are assigned to this account.</p>}</div></aside></div>
   </main></AppShell>;
 }
 
@@ -841,15 +844,11 @@ function ReviewPage() {
 }
 
 function ChildPractice() {
-  type BrowserRecognition = {
-    continuous: boolean;
-    interimResults: boolean;
-    lang: string;
-    onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-    onerror: (() => void) | null;
-    start: () => void;
-    stop: () => void;
-  };
+  const selectedChild = useSyncExternalStore(subscribeLiveData, getSelectedLiveChild);
+  return <ChildPracticeContent key={selectedChild?.id || "none"}/>;
+}
+
+function ChildPracticeContent() {
   const [location] = useLocation();
   const selected = getChildProfile(
     (location.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1] || getSelectedChildFromLocation()).toLowerCase(),
@@ -862,6 +861,11 @@ function ChildPractice() {
   const [wordPosition, setWordPosition] = useState("Initial");
   const [index, setIndex] = useState(0);
   const [recording, setRecording] = useState(false);
+  const [scoring, setScoring] = useState(false);
+  const [startingRecording, setStartingRecording] = useState(false);
+  const consent = useRecordingConsent(child?.id);
+  const consentRef = useRef<boolean | null>(null);
+  consentRef.current = consent.granted;
   const [results, setResults] = useState<Record<number, number>>({});
   const [heard, setHeard] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
@@ -875,15 +879,17 @@ function ChildPractice() {
   const [guidanceView, setGuidanceView] = useState<"front" | "side">("front");
   const [completionConfirmed, setCompletionConfirmed] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
-  const recognitionRef = useRef<BrowserRecognition | null>(null);
-  const browserTranscriptRef = useRef("");
+  const streamRef = useRef<MediaStream | null>(null);
+  const stopTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const recordPendingRef = useRef(false);
   const chunksRef = useRef<Blob[]>([]);
   const word = practiceItems[index]?.word;
 
   const getCoachingTip = (score: number, phrase: string) => {
-    if (score >= 80) return `Nice work! Keep the same mouth shape and say "${phrase}" a little slower for an extra smooth finish.`;
-    if (score >= 60) return `You’re close. Try making the sound a bit longer and keep your lips relaxed before the word.`;
-    return `Try again: start with the sound by itself, then say "${phrase}" gently and match the same mouth position.`;
+    if (score >= 80) return `Nice work! The speech recognizer heard "${phrase}". Keep practicing with your therapist's guidance.`;
+    if (score >= 60) return "Great effort. Try the word once more at a comfortable pace.";
+    return `Try again gently: listen to "${phrase}" and give it another go.`;
   };
 
   useEffect(() => {
@@ -964,14 +970,28 @@ function ChildPractice() {
   }, [word]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (recorderRef.current && recorderRef.current.state !== "inactive") {
-        recorderRef.current.stop();
-      }
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      mountedRef.current = false;
+      if (stopTimerRef.current !== null) window.clearTimeout(stopTimerRef.current);
+      const recorder = recorderRef.current;
+      if (recorder) { recorder.onstop = null; if (recorder.state !== "inactive") recorder.stop(); }
+      streamRef.current?.getTracks().forEach(track => track.stop());
+      streamRef.current = null;
       if ("speechSynthesis" in window) window.speechSynthesis.cancel();
     };
+  }, []);
+
+  useEffect(() => {
+    return () => { if (audioUrl) URL.revokeObjectURL(audioUrl); };
   }, [audioUrl]);
+
+  useEffect(() => {
+    if (consent.granted !== true && recorderRef.current?.state === "recording") {
+      recorderRef.current.stop();
+      setError("Recording stopped because permission is no longer confirmed.");
+    }
+  }, [consent.granted]);
 
   const hear = () => {
     setHeard(true);
@@ -981,9 +1001,11 @@ function ChildPractice() {
     }
   };
 
-  const finishRecording = async (blob: Blob, browserTranscript = "") => {
-    if (!child || !sessionId || !word || blob.size === 0) return;
+  const finishRecording = async (blob: Blob, durationMs: number) => {
+    if (!mountedRef.current) return;
     setRecording(false);
+    if (!child || !sessionId || !word || blob.size === 0 || consentRef.current !== true) return;
+    setScoring(true);
     setError("");
 
     const url = URL.createObjectURL(blob);
@@ -999,8 +1021,8 @@ function ChildPractice() {
       form.append("word", word);
       form.append("target_sound", targetSound);
       form.append("word_position", wordPosition);
-      if (browserTranscript.trim()) form.append("client_transcription", browserTranscript.trim());
-      form.append("audio", blob, `${word}.wav`);
+      const extension = blob.type.includes("mp4") ? "m4a" : blob.type.includes("ogg") ? "ogg" : blob.type.includes("wav") ? "wav" : "webm";
+      form.append("audio", blob, `practice.${extension}`);
 
       const score = await apiFetchForm<{
         overallScore: number;
@@ -1022,7 +1044,7 @@ function ChildPractice() {
           target_sound: targetSound,
           word_position: wordPosition,
           scoring_token: score.scoringToken,
-          duration_ms: Math.round(blob.size / 20),
+          duration_ms: Math.min(120000, Math.round(durationMs)),
         }),
       });
 
@@ -1034,57 +1056,58 @@ function ChildPractice() {
       window.dispatchEvent(new CustomEvent("sound-buddy-data-change", { detail: result }));
     } catch (err) {
       setError(err instanceof Error ? err.message : "We couldn't score that recording. Please try again.");
+    } finally {
+      if (mountedRef.current) setScoring(false);
     }
   };
 
   const record = async () => {
     if (recording) {
-      recorderRef.current?.stop();
+      if (recorderRef.current?.state === "recording") recorderRef.current.stop();
       return;
     }
-
+    if (scoring || recordPendingRef.current) return;
     if (!recordingSupported) {
       setError("Microphone recording is unavailable on this device.");
       return;
     }
-
+    recordPendingRef.current = true;
+    setStartingRecording(true);
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      browserTranscriptRef.current = "";
-      const recognitionConstructor = (window as unknown as { SpeechRecognition?: new () => BrowserRecognition; webkitSpeechRecognition?: new () => BrowserRecognition }).SpeechRecognition
-        || (window as unknown as { webkitSpeechRecognition?: new () => BrowserRecognition }).webkitSpeechRecognition;
-      if (recognitionConstructor) {
-        const recognition = new recognitionConstructor();
-        recognition.continuous = true;
-        recognition.interimResults = false;
-        recognition.lang = "en-US";
-        recognition.onresult = event => {
-          browserTranscriptRef.current = Array.from({ length: event.results.length }, (_, resultIndex) => event.results[resultIndex][0].transcript).join(" ");
-        };
-        recognition.onerror = () => undefined;
-        recognitionRef.current = recognition;
-        try { recognition.start(); } catch { /* recording still works with local Whisper */ }
+      if (!await consent.refresh()) {
+        setError("A linked caregiver must enable recording permission before you practice.");
+        return;
       }
+      consentRef.current = true;
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current || consentRef.current !== true) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      const recorder = new MediaRecorder(stream);
+      streamRef.current = stream;
       chunksRef.current = [];
       recorderRef.current = recorder;
-
+      const startedAt = performance.now();
       recorder.ondataavailable = event => {
         if (event.data.size) chunksRef.current.push(event.data);
       };
-
       recorder.onstop = () => {
-        stream.getTracks().forEach(track => track.stop());
-        recognitionRef.current?.stop();
-        recognitionRef.current = null;
-        void finishRecording(
-          new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" }),
-          browserTranscriptRef.current,
-        );
+        if (stopTimerRef.current !== null) window.clearTimeout(stopTimerRef.current);
+        stream?.getTracks().forEach(track => track.stop());
+        streamRef.current = null;
         recorderRef.current = null;
+        if (!mountedRef.current) return;
+        setRecording(false);
+        if (consentRef.current === true) {
+          void finishRecording(new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" }), performance.now() - startedAt);
+        }
       };
-
       recorder.start();
+      stopTimerRef.current = window.setTimeout(() => {
+        if (recorder.state === "recording") recorder.stop();
+      }, 20000);
       setRecording(true);
       setResults(current => {
         const nextResults = { ...current };
@@ -1092,11 +1115,16 @@ function ChildPractice() {
         return nextResults;
       });
     } catch {
+      stream?.getTracks().forEach(track => track.stop());
       setError("Microphone access was not granted. Please allow microphone access and try again.");
+    } finally {
+      recordPendingRef.current = false;
+      if (mountedRef.current) setStartingRecording(false);
     }
   };
 
   const next = () => {
+    if (recording || scoring || startingRecording) return;
     if (!Object.prototype.hasOwnProperty.call(results, index)) {
       setError("Record this word first so Buddy can score it.");
       return;
@@ -1427,6 +1455,13 @@ function ChildPractice() {
                 </div>
               )}
 
+              {consent.granted !== true && <div role="status" className="mt-5 rounded-xl border border-[#e5cc8f] bg-[#fff5db] p-4 text-sm text-[#795c22]">
+                <strong>{consent.granted === false ? "Recording permission is needed" : "Checking recording permission"}</strong>
+                <p className="mt-1">{consent.error || "Ask a linked caregiver to enable speech recording on their dashboard. You can still listen to the practice word."}</p>
+                <button type="button" className="sb-button sb-button-outline mt-3" onClick={() => void consent.refresh()}>Check again</button>
+              </div>}
+              {scoring && <p role="status" className="mt-4 text-center text-sm font-semibold text-[#245c55]">Buddy is processing your recording…</p>}
+              <p className="mt-3 text-center text-xs text-[#617873]">Speech recognition provides practice feedback, not a clinical pronunciation assessment.</p>
               <div className="mt-7 rounded-[28px] bg-[#fffaf0] px-3 py-7 sm:px-6">
                 <div className="mb-5 text-center">
                   <div className="text-3xl">🌞</div>
@@ -1453,7 +1488,7 @@ function ChildPractice() {
                   <button
                     type="button"
                     onClick={record}
-                    disabled={!recordingSupported}
+                    disabled={!recordingSupported || scoring || startingRecording || (!recording && consent.granted !== true)}
                     className="group flex min-w-0 flex-col items-center gap-2 text-center text-[#234d49] disabled:cursor-not-allowed disabled:opacity-50"
                     data-testid="button-record-practice"
                   >
@@ -1463,7 +1498,7 @@ function ChildPractice() {
                       🎙️
                     </span>
                     <strong className="text-sm font-extrabold sm:text-base">
-                      {recording ? "Tap to stop" : "Tap to record"}
+                      {recording ? "Tap to stop" : scoring ? "Scoring…" : startingRecording ? "Checking…" : "Tap to record"}
                     </strong>
                     <small className="text-[11px] leading-4 text-[#6c8581] sm:text-xs">
                       {recording ? "Recording…" : practiceMode === "slow" ? "Say it slowly" : "Say it clearly"}
@@ -1473,7 +1508,7 @@ function ChildPractice() {
                   <button
                     type="button"
                     onClick={next}
-                    disabled={!word || !Object.prototype.hasOwnProperty.call(results, index) || index >= practiceItems.length - 1}
+                    disabled={recording || scoring || startingRecording || !word || !Object.prototype.hasOwnProperty.call(results, index) || index >= practiceItems.length - 1}
                     className={`group flex min-w-0 flex-col items-center gap-2 text-center text-[#234d49] ${
                       !word || !Object.prototype.hasOwnProperty.call(results, index) || index >= practiceItems.length - 1
                         ? "cursor-not-allowed opacity-40"
@@ -1840,7 +1875,11 @@ function TonguePlacementPage() {
   );
 }
 function CaregiverMessages() {
-  const selectedChild = getSelectedChildProfile();
+  const selectedChild = useSyncExternalStore(subscribeLiveData, getSelectedLiveChild);
+  return <CaregiverMessagesContent key={selectedChild?.id || "none"} selectedChild={selectedChild}/>;
+}
+
+function CaregiverMessagesContent({ selectedChild }: { selectedChild: ReturnType<typeof getSelectedLiveChild> }) {
   const [messages, setMessages] = useState<Array<{ id: string; body: string; sender_user_id: string; created_at: string }>>([]);
   const [draft, setDraft] = useState(""); const [error, setError] = useState(""); const [sending, setSending] = useState(false);
   const load = async () => { if (!selectedChild) return; try { setMessages(await apiFetch<typeof messages>(`/api/messages/${selectedChild.id}`)); setError(""); } catch (err) { setError(err instanceof Error ? err.message : "Unable to load messages."); } };
@@ -1851,7 +1890,11 @@ function CaregiverMessages() {
 }
 
 function CaregiverDashboard() {
-  const selectedChild = getSelectedChildProfile();
+  const selectedChild = useSyncExternalStore(subscribeLiveData, getSelectedLiveChild);
+  return <CaregiverDashboardContent key={selectedChild?.id || "none"} selectedChild={selectedChild}/>;
+}
+
+function CaregiverDashboardContent({ selectedChild }: { selectedChild: ReturnType<typeof getSelectedLiveChild> }) {
   const [progress, setProgress] = useState<{ mastery: number; adherence: number; average_score: number; recent_average: number; current_tier: string } | null>(null);
   const [history, setHistory] = useState<Array<{ created_at: string; mastery: number }>>([]);
   const [messages, setMessages] = useState<Array<{ id: string; body: string; created_at: string; sender_user_id: string }>>([]);
@@ -1860,7 +1903,7 @@ function CaregiverDashboard() {
   useEffect(() => { void load(); const sync = () => void load(); window.addEventListener("sound-buddy-realtime", sync); return () => window.removeEventListener("sound-buddy-realtime", sync); }, [selectedChild?.id]);
   if (!selectedChild) return <AppShell role="caregiver"><main className="sb-content"><div className="sb-card p-8 text-center">No child is linked to this account.</div></main></AppShell>;
   const mastery = Math.round(progress?.mastery ?? selectedChild.mastery); const adherence = Math.round(progress?.adherence ?? selectedChild.adherence); const latest = progress?.recent_average ? Math.round(progress.recent_average) : mastery;
-  return <AppShell role="caregiver"><main className="sb-content"><TopBar eyebrow={`${selectedChild.name.split(" ")[0]}’s care circle · live`} title="A little practice. A lot of proud." action={<Link href="/app/caregiver/messages" className="sb-button sb-button-outline"><MessageCircle size={15}/> Messages</Link>} />{error && <div role="alert" className="mb-5 rounded-xl bg-[#fcede7] p-3 text-sm font-semibold text-[#a44f40]">{error}</div>}<section className="sb-card overflow-hidden bg-[#fffaf1]"><div className="grid items-center gap-8 bg-[#e0efeb] px-6 py-8 sm:px-9 lg:grid-cols-[1.2fr_.8fr]"><div><div className="flex items-center gap-3"><Avatar initials={selectedChild.initials} color={selectedChild.color}/><div><p className="text-sm font-bold text-[#245c55]">{selectedChild.name} · Age {selectedChild.age}</p><p className="text-xs text-[#617873]">{todayLabel()}</p></div></div><h2 className="sb-display mt-7 text-4xl font-semibold leading-tight text-[#203d3a]">Ready for one<br/><span className="text-[#d8634f]">small win?</span></h2><p className="mt-3 max-w-sm text-sm leading-6 text-[#48665f]">Latest practice signal: {latest}%. The active plan is ready for the next attempt.</p><Link href="/app/child/practice" className="sb-button sb-button-warm mt-6"><Play size={16} fill="currentColor"/> Start practice</Link></div><div className="relative hidden min-h-[230px] lg:block"><div className="sb-blob right-8 top-0 h-[220px] w-[250px] rotate-12 bg-[#f8c968]"/><div className="absolute right-14 top-8 grid h-[170px] w-[170px] place-items-center rounded-full border-2 border-dashed border-[#b68b3b]/40"><div className="grid h-24 w-24 place-items-center rounded-[32px] bg-[#ef765b] text-[#fff8ec] shadow-lg"><Volume2 size={40}/></div></div></div></div><div className="grid gap-6 p-6 sm:p-9 lg:grid-cols-[.75fr_1.25fr]"><div><div className="sb-kicker">This week</div><h3 className="sb-display mt-1 text-2xl font-semibold">Steady looks good.</h3><div className="mt-6 flex items-center gap-5"><ProgressRing value={adherence} label="adherence"/><div><p className="text-sm font-bold">{adherence}% adherence</p><p className="mt-1 text-xs leading-5 text-[hsl(var(--muted-foreground))]">Calculated from real practice days.</p></div></div></div><div className="rounded-2xl bg-[#f5f1e9] p-5"><div className="flex items-center justify-between"><div><div className="sb-kicker">Live progress</div><p className="sb-display mt-1 text-2xl font-semibold">Mastery {mastery}%</p></div><TrendingUp className="text-[#286b62]" size={20}/></div><div className="mt-7 flex items-end gap-2">{history.slice(-7).map((point,i)=><div className="flex flex-1 flex-col items-center gap-2" key={point.created_at}><div className="w-full rounded-t-md bg-[#4d9186]" style={{height:`${Math.max(8, point.mastery * .9)}px`, opacity:.45+i*.07}}/><span className="text-[9px] text-[hsl(var(--muted-foreground))]">{new Date(point.created_at).toLocaleDateString(undefined,{weekday:"short"}).slice(0,1)}</span></div>)}{!history.length && <p className="py-8 text-sm text-[hsl(var(--muted-foreground))]">Progress history will appear after the first live attempt.</p>}</div><p className="mt-4 text-xs text-[hsl(var(--muted-foreground))]">Current tier: <strong>{progress?.current_tier || "Not set"}</strong></p></div></div></section><div className="mt-6 grid gap-4 md:grid-cols-2"><div className="sb-card p-5"><div className="flex items-center gap-2 text-[#d8634f]"><MessageCircle size={17}/><span className="sb-kicker">Care team</span></div><p className="sb-display mt-5 text-xl leading-tight">{messages.at(-1)?.body || "No messages yet. Your therapist can leave guidance here."}</p>{messages.at(-1) && <p className="mt-4 text-xs text-[hsl(var(--muted-foreground))]">{new Date(messages.at(-1)!.created_at).toLocaleString()}</p>}<Link href="/app/caregiver/messages" className="mt-4 inline-block text-xs font-bold text-[#bf5b49]">Open messages <ArrowRight size={13} className="ml-1 inline"/></Link></div><div className="sb-card bg-[#245c55] p-5 text-[#fff8ec]"><div className="flex items-center gap-2 text-[#f8c968]"><Heart size={17} fill="currentColor"/><span className="sb-kicker text-[#fff8ec]/55">A note for you</span></div><p className="sb-display mt-5 text-2xl leading-tight">Notice the trying, not just the sound.</p><p className="mt-4 text-xs leading-6 text-[#fff8ec]/55">Your encouragement is part of the practice.</p></div></div></main></AppShell>;
+  return <AppShell role="caregiver"><main className="sb-content"><TopBar eyebrow={`${selectedChild.name.split(" ")[0]}’s care circle · live`} title="A little practice. A lot of proud." action={<Link href="/app/caregiver/messages" className="sb-button sb-button-outline"><MessageCircle size={15}/> Messages</Link>} />{error && <div role="alert" className="mb-5 rounded-xl bg-[#fcede7] p-3 text-sm font-semibold text-[#a44f40]">{error}</div>}<section className="sb-card overflow-hidden bg-[#fffaf1]"><div className="grid items-center gap-8 bg-[#e0efeb] px-6 py-8 sm:px-9 lg:grid-cols-[1.2fr_.8fr]"><div><div className="flex items-center gap-3"><Avatar initials={selectedChild.initials} color={selectedChild.color}/><div><p className="text-sm font-bold text-[#245c55]">{selectedChild.name} · Age {selectedChild.age}</p><p className="text-xs text-[#617873]">{todayLabel()}</p></div></div><h2 className="sb-display mt-7 text-4xl font-semibold leading-tight text-[#203d3a]">Ready for one<br/><span className="text-[#d8634f]">small win?</span></h2><p className="mt-3 max-w-sm text-sm leading-6 text-[#48665f]">Latest practice signal: {latest}%. The active plan is ready for the next attempt.</p><Link href="/app/child/practice" className="sb-button sb-button-warm mt-6"><Play size={16} fill="currentColor"/> Start practice</Link></div><div className="relative hidden min-h-[230px] lg:block"><div className="sb-blob right-8 top-0 h-[220px] w-[250px] rotate-12 bg-[#f8c968]"/><div className="absolute right-14 top-8 grid h-[170px] w-[170px] place-items-center rounded-full border-2 border-dashed border-[#b68b3b]/40"><div className="grid h-24 w-24 place-items-center rounded-[32px] bg-[#ef765b] text-[#fff8ec] shadow-lg"><Volume2 size={40}/></div></div></div></div><div className="grid gap-6 p-6 sm:p-9 lg:grid-cols-[.75fr_1.25fr]"><div><div className="sb-kicker">This week</div><h3 className="sb-display mt-1 text-2xl font-semibold">Steady looks good.</h3><div className="mt-6 flex items-center gap-5"><ProgressRing value={adherence} label="adherence"/><div><p className="text-sm font-bold">{adherence}% adherence</p><p className="mt-1 text-xs leading-5 text-[hsl(var(--muted-foreground))]">Calculated from real practice days.</p></div></div></div><div className="rounded-2xl bg-[#f5f1e9] p-5"><div className="flex items-center justify-between"><div><div className="sb-kicker">Live progress</div><p className="sb-display mt-1 text-2xl font-semibold">Mastery {mastery}%</p></div><TrendingUp className="text-[#286b62]" size={20}/></div><div className="mt-7 flex items-end gap-2">{history.slice(-7).map((point,i)=><div className="flex flex-1 flex-col items-center gap-2" key={point.created_at}><div className="w-full rounded-t-md bg-[#4d9186]" style={{height:`${Math.max(8, point.mastery * .9)}px`, opacity:.45+i*.07}}/><span className="text-[9px] text-[hsl(var(--muted-foreground))]">{new Date(point.created_at).toLocaleDateString(undefined,{weekday:"short"}).slice(0,1)}</span></div>)}{!history.length && <p className="py-8 text-sm text-[hsl(var(--muted-foreground))]">Progress history will appear after the first live attempt.</p>}</div><p className="mt-4 text-xs text-[hsl(var(--muted-foreground))]">Current tier: <strong>{progress?.current_tier || "Not set"}</strong></p></div></div></section><RecordingConsentCard key={selectedChild.id} childId={selectedChild.id} childName={selectedChild.name}/><div className="mt-6 grid gap-4 md:grid-cols-2"><div className="sb-card p-5"><div className="flex items-center gap-2 text-[#d8634f]"><MessageCircle size={17}/><span className="sb-kicker">Care team</span></div><p className="sb-display mt-5 text-xl leading-tight">{messages.at(-1)?.body || "No messages yet. Your therapist can leave guidance here."}</p>{messages.at(-1) && <p className="mt-4 text-xs text-[hsl(var(--muted-foreground))]">{new Date(messages.at(-1)!.created_at).toLocaleString()}</p>}<Link href="/app/caregiver/messages" className="mt-4 inline-block text-xs font-bold text-[#bf5b49]">Open messages <ArrowRight size={13} className="ml-1 inline"/></Link></div><div className="sb-card bg-[#245c55] p-5 text-[#fff8ec]"><div className="flex items-center gap-2 text-[#f8c968]"><Heart size={17} fill="currentColor"/><span className="sb-kicker text-[#fff8ec]/55">A note for you</span></div><p className="sb-display mt-5 text-2xl leading-tight">Notice the trying, not just the sound.</p><p className="mt-4 text-xs leading-6 text-[#fff8ec]/55">Your encouragement is part of the practice.</p></div></div></main></AppShell>;
 }
 
 export { PublicLanding, LoginPage, TherapistDashboard, ChildProfile, PlansPage, CurriculumPage, ReviewPage, ChildPractice, TonguePlacementPage, CaregiverDashboard, CaregiverMessages };

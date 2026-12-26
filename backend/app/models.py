@@ -56,6 +56,7 @@ class RegisterRequest(BaseModel):
     username: str | None = Field(default=None, min_length=3, max_length=80)
     password: str = Field(min_length=8, max_length=256)
     role: Role = Role.caregiver
+    therapist_invite_code: str | None = Field(default=None, max_length=256)
 
     @field_validator("name", "email", "username", mode="before")
     @classmethod
@@ -337,7 +338,7 @@ class CostUsage(BaseModel):
 
 
 class PlanUpdate(BaseModel):
-    targets: list[PlanTarget]
+    targets: list[PlanTarget] = Field(min_length=1, max_length=8)
     tier: Tier
     cadence_per_week: int = Field(ge=1, le=7)
     review_date: date

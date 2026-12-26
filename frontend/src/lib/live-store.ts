@@ -25,6 +25,8 @@ const initials = (name: string) => name.split(/\s+/).map(p => p[0]).join("").sli
 export const normalizeLiveChild = (child: Omit<LiveChild, "slug" | "initials" | "color">, index = 0): LiveChild => ({ ...child, caregiver_ids: child.caregiver_ids || [], slug: slugify(child.name), initials: initials(child.name), color: palette[index % palette.length] });
 
 export async function loadLiveContext(nextProfile?: UserProfile) {
+  const priorProfileId = profile?.id;
+  const priorSelection = selectedChildId;
   profile = nextProfile || await apiFetch<UserProfile>("/api/auth/profile");
   if (profile.role === "therapist" || profile.role === "admin") {
     children = await apiFetch<LiveChild[]>("/api/therapists/me/caseload").then(rows => rows.map(normalizeLiveChild));
@@ -34,7 +36,8 @@ export async function loadLiveContext(nextProfile?: UserProfile) {
     const child = await apiFetch<LiveChild>(`/api/children/${profile.child_id}`);
     children = [normalizeLiveChild(child)];
   }
-  selectedChildId = children[0]?.id || profile.child_id || null;
+  selectedChildId = priorProfileId === profile.id && children.some(child => child.id === priorSelection)
+    ? priorSelection : children[0]?.id || profile.child_id || null;
   window.dispatchEvent(new Event("sound-buddy-data-change"));
   return profile;
 }

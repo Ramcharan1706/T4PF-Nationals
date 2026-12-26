@@ -42,6 +42,14 @@ class OrganizationNotFoundError(RepositoryError):
     """The configured registration organization is missing from the database."""
 
 
+class RepositoryConflictError(RepositoryError):
+    """A concurrent or repeated write conflicts with current state."""
+
+
+class RepositoryConsentError(RepositoryError):
+    """Recording requires active caregiver consent."""
+
+
 class RepositorySchemaError(RepositoryError):
     """A required Supabase table or schema object is missing."""
 
@@ -65,6 +73,29 @@ class Repository:
     def create_user(self, user: User, password: str) -> User: raise NotImplementedError
     def delete_user(self, user_id: UUID) -> None: raise NotImplementedError
     def organization_exists(self, organization_id: UUID) -> bool: raise NotImplementedError
+
+    # Narrow lookups are overridden by server database adapters. Existing local
+    # fixtures keep their simple implementation.
+    def get_user(self, user_id): return next((u for u in self.users() if u.id == user_id), None)
+    def users_for_organization(self, organization_id, role=None):
+        return [u for u in self.users() if u.organization_id == organization_id and (role is None or u.role == role)]
+    def children_for_organization(self, organization_id): return [c for c in self.children() if c.organization_id == organization_id]
+    def children_for_therapist(self, therapist_id): return [c for c in self.children() if c.therapist_id == therapist_id]
+    def children_for_caregiver(self, caregiver_id): return [c for c in self.children() if caregiver_id in c.caregiver_ids]
+    def plans_for_therapist(self, therapist_id): return [p for p in self.plans() if p.therapist_id == therapist_id]
+    def audits_for_organization(self, organization_id): return [a for a in self.audits() if a.organization_id == organization_id]
+    def get_note(self, note_id): return next((n for n in self.notes() if n.id == note_id), None)
+    def get_child(self, child_id): return next((c for c in self.children() if c.id == child_id), None)
+    def get_session(self, session_id): return next((s for s in self.sessions() if s.id == session_id), None)
+    def get_attempt(self, attempt_id): return next((a for a in self.attempts() if a.id == attempt_id), None)
+    def get_plan(self, plan_id): return next((p for p in self.plans() if p.id == plan_id), None)
+    def plans_for_child(self, child_id): return [p for p in self.plans() if p.child_id == child_id]
+    def attempts_for_child(self, child_id): return [a for a in self.attempts() if a.child_id == child_id]
+    def sessions_for_child(self, child_id): return [s for s in self.sessions() if s.child_id == child_id]
+    def snapshots_for_child(self, child_id): return [p for p in self.progress_snapshots() if p.child_id == child_id]
+    def notes_for_child(self, child_id): return [n for n in self.notes() if n.child_id == child_id]
+    def messages_for_child(self, child_id): return [m for m in self.messages() if m.child_id == child_id]
+    def consents_for_child(self, child_id): return [c for c in self.consents() if c.child_id == child_id]
 
     def add_plan(self, plan: TherapyPlan) -> TherapyPlan: raise NotImplementedError
     def add_child(self, child: Child) -> Child: raise NotImplementedError
@@ -426,6 +457,8 @@ class SQLiteRepository(Repository):
         with self._lock:
             try:
                 self._conn.execute("BEGIN")
+                if self._conn.execute("SELECT 1 FROM records WHERE entity='attempts' AND id=?", (str(attempt.id),)).fetchone():
+                    raise RepositoryConflictError("This assessment has already been recorded")
                 for entity, obj in (("attempts", attempt), ("children", child), ("plans", plan), ("progress_snapshots", snapshot), ("audits", audit)):
                     payload = json.dumps(obj.model_dump(mode="json"), separators=(",", ":"), ensure_ascii=False)
                     self._conn.execute("INSERT INTO records(entity,id,payload,updated_at) VALUES(?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(entity,id) DO UPDATE SET payload=excluded.payload, updated_at=CURRENT_TIMESTAMP", (entity, str(obj.id), payload))
@@ -688,33 +721,7 @@ class SupabaseRepository(Repository):
             },
             "p_targets": [{"target_sound": target.sound, "position": target.position, "words": target.words} for target in plan.targets],
         }
-        try:
-            self._request("POST", "rpc/create_therapy_plan_transaction", json=payload, prefer="return=minimal")
-        except RepositorySchemaError:
-            # Compatibility for deployments that have not applied migration 008
-            # yet. The migration remains required for atomic plan writes.
-            self._request("PATCH", "therapy_plans", params={"child_id": f"eq.{plan.child_id}", "active": "eq.true"}, json={"active": False}, prefer="return=minimal")
-            try:
-                self._request("POST", "therapy_plans", json={
-                    "id": str(plan.id), "child_id": str(plan.child_id), "therapist_id": str(plan.therapist_id),
-                    "tier": plan.tier.value, "cadence_per_week": plan.cadence_per_week,
-                    "review_date": plan.review_date.isoformat(), "cue": plan.cue,
-                    "adaptive_recommended_tier": plan.adaptive_recommended_tier.value,
-                    "therapist_override_tier": plan.therapist_override_tier.value if plan.therapist_override_tier else None,
-                    "active": True,
-                }, prefer="return=minimal")
-                for target in plan.targets:
-                    rows = self._request("GET", "words", params={
-                        "select": "id", "word": f"in.({','.join(target.words)})",
-                        "target_sound": f"eq.{target.sound}", "word_position": f"eq.{target.position}", "active": "eq.true",
-                    })
-                    self._request("POST", "therapy_plan_targets", json={
-                        "therapy_plan_id": str(plan.id), "target_sound": target.sound,
-                        "position": target.position, "word_ids": [row["id"] for row in rows],
-                    })
-            except Exception:
-                self._request("DELETE", "therapy_plans", params={"id": f"eq.{plan.id}"}, prefer="return=minimal")
-                raise
+        self._request("POST", "rpc/create_therapy_plan_transaction", json=payload, prefer="return=minimal")
         return plan
 
     def add_child(self, child: Child) -> Child:
@@ -755,13 +762,16 @@ class SupabaseRepository(Repository):
         return attempt
 
     def persist_attempt_transaction(self, attempt, child, plan, snapshot, audit):
-        self._request("POST", "rpc/record_attempt_transaction", json={
+        try:
+            self._request("POST", "rpc/record_attempt_transaction", json={
             "p_attempt": attempt.model_dump(mode="json"),
             "p_child": child.model_dump(mode="json"),
             "p_plan": plan.model_dump(mode="json"),
             "p_snapshot": snapshot.model_dump(mode="json"),
             "p_audit": audit.model_dump(mode="json"),
-        }, prefer="return=minimal")
+            }, prefer="return=minimal")
+        except DuplicateUserError as exc:
+            raise RepositoryConflictError("This assessment has already been recorded") from exc
         return attempt
 
     def update_child(self, child: Child) -> Child:
@@ -835,7 +845,7 @@ class SupabaseRepository(Repository):
         except httpx.RequestError as exc:
             raise RepositoryUnavailableError("Supabase audio storage is unavailable") from exc
         if response.status_code >= 400:
-            raise RuntimeError("Supabase audio signing failed")
+            raise RepositoryError("Supabase audio signing failed")
         signed = response.json().get("signedURL")
         return f"{settings.supabase_url.rstrip('/')}/storage/v1{signed}" if signed and signed.startswith("/") else signed
 
@@ -844,6 +854,9 @@ settings.validate_runtime()
 
 if settings.demo_mode or settings.database_backend.casefold() == "memory":
     repository: Repository = InMemoryRepository()
+elif settings.database_backend.casefold() == "neon":
+    from app.neon_repository import NeonRepository
+    repository = NeonRepository()
 elif settings.database_backend.casefold() == "supabase":
     repository = SupabaseRepository()
 else:
