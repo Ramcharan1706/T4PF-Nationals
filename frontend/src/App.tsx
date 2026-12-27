@@ -29,7 +29,8 @@ function Router() {
         <Route path="/" component={PublicLanding} />
         <Route path="/login" component={LoginPage} />
         <Route path="/app/therapist/dashboard">{() => <RoleGuard role="therapist"><TherapistDashboard /></RoleGuard>}</Route>
-        <Route path="/app/therapist/children/:childId">{() => <RoleGuard role="therapist"><ChildProfile /></RoleGuard>}</Route>
+        <Route path="/app/therapist/children">{() => <RoleGuard role="therapist"><TherapistDashboard directory /></RoleGuard>}</Route>
+        <Route path="/app/therapist/children/:childId">{({childId}) => <RoleGuard role="therapist"><ChildProfile key={childId} childId={childId} /></RoleGuard>}</Route>
         <Route path="/app/therapist/plans">{() => <RoleGuard role="therapist"><PlansPage /></RoleGuard>}</Route>
         <Route path="/app/therapist/library">{() => <RoleGuard role="therapist"><CurriculumPage /></RoleGuard>}</Route>
         <Route path="/app/therapist/review">{() => <RoleGuard role="therapist"><ReviewPage /></RoleGuard>}</Route>

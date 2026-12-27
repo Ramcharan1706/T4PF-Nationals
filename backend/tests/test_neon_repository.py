@@ -41,6 +41,7 @@ class FakeAuthStorage:
 
     def store_audio(self,name,data,content_type): self.audio[name]=data; return name
     def delete_audio(self,name): self.audio.pop(name,None)
+    def read_audio(self,name): return (self.audio[name], "audio/webm") if name in self.audio else None
     def signed_audio_url(self,name): return "https://storage.example.test/" + name
 
 
@@ -127,3 +128,63 @@ def test_attempt_concurrency_idempotency_and_consent(neon):
     neon.add_consent(ConsentRecord(child_id=child.id,organization_id=ORG,granted_by=caregiver.id,consent_type="speech_recording",granted=False))
     with pytest.raises(RepositoryConsentError): submit("sun",95)
     assert len(neon.attempts_for_child(child.id)) == 2
+
+
+def test_therapist_can_be_linked_as_caregiver_in_neon(neon):
+    from app.repository import RepositoryConflictError
+    therapist, caregiver, _, child, _, _ = setup_child(neon)
+    identifier = uuid4().hex
+    linked = neon.create_user(User(name="Dual workspace", email=f"{identifier}@example.test", username=identifier, role=Role.therapist, organization_id=ORG), "test-password")
+    child.caregiver_ids.append(linked.id)
+    neon.update_child(child)
+    assert neon.user_by_email(ORG, linked.email.upper()).id == linked.id
+    assert neon.user_by_email(uuid4(), linked.email) is None
+    assert linked.id in neon.get_child(child.id).caregiver_ids
+    assert any(item.id == child.id for item in neon.children_for_caregiver(linked.id))
+    assert neon.get_user(linked.id).role == Role.therapist
+    child.caregiver_ids.append(therapist.id)
+    with pytest.raises(RepositoryConflictError):
+        neon.update_child(child)
+    assert therapist.id not in neon.get_child(child.id).caregiver_ids
+    child.caregiver_ids = [caregiver.id]
+    neon.update_child(child)
+    assert child.id not in [item.id for item in neon.children_for_caregiver(linked.id)]
+
+def test_dual_workspace_practice_and_audio_via_neon(neon, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import auth, main
+    from app.config import settings
+    from app.local_auth import create_access_token
+    therapist, caregiver, _, child, _, session = setup_child(neon)
+    key = uuid4().hex
+    dual = neon.create_user(User(name="Linked therapist",email=f"{key}@example.test",username=key,role=Role.therapist,organization_id=ORG),"test-password")
+    child.caregiver_ids.append(dual.id)
+    neon.update_child(child)
+    monkeypatch.setattr(main, "repository", neon)
+    monkeypatch.setattr(auth, "repository", neon)
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(main, "_rate_limit_buckets", {})
+    monkeypatch.setattr(main, "hosted_whisper_provider", None)
+    async def speech(_audio): return "sun"
+    monkeypatch.setattr(main.whisper_provider, "transcribe", speech)
+    client = TestClient(main.app)
+    headers = {"Authorization":f"Bearer {create_access_token(dual)}"}
+    data = {"child_id":str(child.id),"session_id":str(session.id),"word":"sun","target_sound":"/s/"}
+    files = {"audio":("practice.webm",b"synthetic","audio/webm")}
+    assert client.post("/api/attempts/score-preview",data=data,files=files,headers=headers).status_code == 403
+    switched = client.post("/api/auth/workspace",json={"role":"caregiver"},headers=headers)
+    assert switched.status_code == 200, switched.text
+    active = {"Authorization":f"Bearer {switched.json()['access_token']}"}
+    scoring = client.post("/api/attempts/score-preview", data=data, files=files, headers=active)
+    assert scoring.status_code == 200, scoring.text
+    submitted = client.post("/api/attempts", json={**data,"scoring_token":scoring.json()["scoringToken"]}, headers=active)
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["mastery"] > 0
+    attempt_id = submitted.json()["attempt"]["id"]
+    recording = f"/api/attempts/{attempt_id}/audio"
+    assert client.get(recording,headers=active).content == b"synthetic"
+    assert client.get(recording,headers={"Authorization":f"Bearer {create_access_token(therapist)}"}).content == b"synthetic"
+    child = neon.get_child(child.id)
+    child.caregiver_ids = [caregiver.id]
+    neon.update_child(child)
+    assert client.get(recording,headers=active).status_code == 403

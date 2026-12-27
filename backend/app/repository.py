@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Iterable, TypeVar
+from urllib.parse import quote
 from uuid import UUID, uuid4
 import hashlib
 import hmac
@@ -16,6 +17,7 @@ import threading
 import httpx
 
 from app.config import settings
+from app.services.audio import MAX_AUDIO_BYTES, playback_type
 from app.models import (
     Attempt, Session, ProgressSnapshot, AuditEvent, Child, CurriculumWord,
     Message, Note, TherapyPlan, User, Role, Tier, PlanTarget, CostUsage, TonguePlacement,
@@ -79,6 +81,9 @@ class Repository:
     def get_user(self, user_id): return next((u for u in self.users() if u.id == user_id), None)
     def users_for_organization(self, organization_id, role=None):
         return [u for u in self.users() if u.organization_id == organization_id and (role is None or u.role == role)]
+    def user_by_email(self, organization_id, email):
+        normalized = email.strip().casefold()
+        return next((u for u in self.users_for_organization(organization_id) if u.email.casefold() == normalized), None)
     def children_for_organization(self, organization_id): return [c for c in self.children() if c.organization_id == organization_id]
     def children_for_therapist(self, therapist_id): return [c for c in self.children() if c.therapist_id == therapist_id]
     def children_for_caregiver(self, caregiver_id): return [c for c in self.children() if caregiver_id in c.caregiver_ids]
@@ -121,6 +126,7 @@ class Repository:
     def store_audio(self, object_name: str, audio_bytes: bytes, content_type: str) -> str: raise NotImplementedError
     def delete_audio(self, object_name: str) -> None: raise NotImplementedError
     def signed_audio_url(self, object_name: str) -> str | None: raise NotImplementedError
+    def read_audio(self, object_name: str) -> tuple[bytes, str | None] | None: raise NotImplementedError
 
 
 class InMemoryRepository(Repository):
@@ -139,6 +145,7 @@ class InMemoryRepository(Repository):
         self._tongue_placements: list[TonguePlacement] = []
         self._consents: list[ConsentRecord] = []
         self._credentials: dict[UUID, str] = {}
+        self._audio: dict[str, tuple[bytes, str]] = {}
         self.seed()
 
     def users(self): return self._users
@@ -187,9 +194,12 @@ class InMemoryRepository(Repository):
     def add_message(self, message): self._messages.append(message); return message
     def add_audit(self, audit): self._audits.append(audit); return audit
     def add_consent(self, consent): self._consents.append(consent); return consent
-    def store_audio(self, object_name, audio_bytes, content_type): return object_name
-    def delete_audio(self, object_name): return None
+    def store_audio(self, object_name, audio_bytes, content_type):
+        self._audio[object_name] = (audio_bytes, content_type)
+        return object_name
+    def delete_audio(self, object_name): self._audio.pop(object_name, None)
     def signed_audio_url(self, object_name): return None
+    def read_audio(self, object_name): return self._audio.get(object_name)
 
     def create_user(self, user: User, password: str) -> User:
         normalized_email = user.email.strip().casefold()
@@ -242,9 +252,9 @@ class InMemoryRepository(Repository):
             Child(id=child_ids[4], name="Noor Shah", age=9, organization_id=org, therapist_id=therapist3.id, caregiver_ids=[], mastery=69, adherence=83, last_practice=datetime.now(timezone.utc) - timedelta(days=1)),
         ])
         self._plans.extend([
-            TherapyPlan(child_id=child_ids[0], therapist_id=therapist.id, targets=[PlanTarget(sound="/s/", words=["sun", "sock", "soap", "snake", "soup"], position="Initial")], tier=Tier.whole_word, cadence_per_week=5, review_date=date.today()+timedelta(days=7), cue="Smile, then let the snake sound slide out.", adaptive_recommended_tier=Tier.whole_word),
+            TherapyPlan(child_id=child_ids[0], therapist_id=therapist.id, targets=[PlanTarget(sound="/s/", words=["sun", "sock", "soap", "snake", "sand"], position="Initial")], tier=Tier.whole_word, cadence_per_week=5, review_date=date.today()+timedelta(days=7), cue="Smile, then let the snake sound slide out.", adaptive_recommended_tier=Tier.whole_word),
             TherapyPlan(child_id=child_ids[1], therapist_id=therapist.id, targets=[PlanTarget(sound="/r/", words=["red", "rain", "run", "rocket"], position="Initial")], tier=Tier.isolation, cadence_per_week=4, review_date=date.today()+timedelta(days=3), adaptive_recommended_tier=Tier.isolation),
-            TherapyPlan(child_id=child_ids[2], therapist_id=therapist2.id, targets=[PlanTarget(sound="/l/", words=["leaf", "lamp", "lion", "ball"], position="Initial")], tier=Tier.sentence, cadence_per_week=5, review_date=date.today()+timedelta(days=14), adaptive_recommended_tier=Tier.sentence),
+            TherapyPlan(child_id=child_ids[2], therapist_id=therapist2.id, targets=[PlanTarget(sound="/l/", words=["leaf", "lamp", "lion"], position="Initial"), PlanTarget(sound="/l/", words=["ball"], position="Final")], tier=Tier.sentence, cadence_per_week=5, review_date=date.today()+timedelta(days=14), adaptive_recommended_tier=Tier.sentence),
         ])
         words = [("sun","/s/","Initial"),("sock","/s/","Initial"),("soap","/s/","Initial"),("snake","/s/","Initial"),("sand","/s/","Initial"),("messy","/s/","Medial"),("pencil","/s/","Medial"),("bus","/s/","Final"),("house","/s/","Final"),("mouse","/s/","Final"),("red","/r/","Initial"),("rain","/r/","Initial"),("rocket","/r/","Initial"),("run","/r/","Initial"),("rabbit","/r/","Initial"),("car","/r/","Final"),("door","/r/","Final"),("floor","/r/","Final"),("leaf","/l/","Initial"),("lamp","/l/","Initial"),("lion","/l/","Initial"),("ball","/l/","Final"),("bell","/l/","Final"),("yellow","/l/","Medial"),("thumb","/th/","Initial"),("three","/th/","Initial"),("think","/th/","Initial"),("birthday","/th/","Medial"),("bath","/th/","Final"),("teeth","/th/","Final"),("earth","/th/","Final")]
         for word, sound, position in words:
@@ -492,6 +502,15 @@ class SQLiteRepository(Repository):
             raise RepositoryError("Invalid audio path")
         path.unlink(missing_ok=True)
     def signed_audio_url(self, object_name): return None
+    def read_audio(self, object_name):
+        path = Path(object_name).resolve()
+        if self.audio_root not in path.parents or not path.is_file():
+            return None
+        with path.open("rb") as recording:
+            data = recording.read(MAX_AUDIO_BYTES + 1)
+        if len(data) > MAX_AUDIO_BYTES:
+            raise RepositoryError("Stored recording exceeds the audio size limit")
+        return data, playback_type(data)
 
     def close(self) -> None:
         with self._lock:
@@ -838,6 +857,27 @@ class SupabaseRepository(Repository):
             raise RepositoryUnavailableError("Supabase audio storage is unavailable") from exc
         if response.status_code >= 400 and response.status_code != 404:
             raise RepositoryError("Supabase audio deletion was rejected")
+
+    def read_audio(self, object_name):
+        # Never expose the service-role key or a reusable signed URL to the browser.
+        # Bound the response size before buffering a stored object.
+        url = f"{settings.supabase_url.rstrip('/')}/storage/v1/object/authenticated/practice-audio/{quote(object_name, safe='/')}"
+        try:
+            with httpx.stream("GET", url, headers=self.headers, timeout=20, follow_redirects=False) as response:
+                if response.status_code in {400, 404}:
+                    return None
+                if response.status_code >= 500 or response.status_code in {408, 429}:
+                    raise RepositoryUnavailableError("Supabase audio storage is unavailable")
+                if response.status_code != 200:
+                    raise RepositoryError("Supabase audio download was rejected")
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    data.extend(chunk)
+                    if len(data) > MAX_AUDIO_BYTES:
+                        raise RepositoryError("Stored recording exceeds the audio size limit")
+                return bytes(data), response.headers.get("content-type")
+        except httpx.RequestError as exc:
+            raise RepositoryUnavailableError("Supabase audio storage is unavailable") from exc
 
     def signed_audio_url(self, object_name):
         try:

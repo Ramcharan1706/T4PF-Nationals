@@ -1,8 +1,9 @@
 import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Link, useLocation } from "wouter";
+import { Link, useLocation, useSearch } from "wouter";
 import { RecordingConsentCard, useRecordingConsent } from "@/components/recording-consent";
-import { apiFetch, apiFetchForm, getStoredProfile, roleDestination, signIn, signUp, signOut } from "@/lib/api";
-import { getLiveChildren, getSelectedLiveChild, normalizeLiveChild, setLiveChildren, setSelectedLiveChild, subscribeLiveData } from "@/lib/live-store";
+import { apiFetch, apiFetchAudio, apiFetchForm, getStoredProfile, getRegistrationOptions, roleDestination, signIn, signUp, signOut, switchWorkspace, ApiError } from "@/lib/api";
+import { inviteFieldMode } from "@/lib/registration-policy";
+import { getLiveChildren, getSelectedLiveChild, findLiveChild, normalizeLiveChild, setLiveChildren, setSelectedLiveChild, subscribeLiveData } from "@/lib/live-store";
 import {
   ArrowRight, Bell, BookOpen, CalendarDays, Check, ChevronRight,
   CircleHelp, ClipboardCheck, Ear, FileText, Heart,
@@ -134,10 +135,10 @@ function Avatar({ initials, color, size = "md" }: { initials: string; color: str
 
 
 type LiveChildShape = { id: string; name: string; age: number; mastery: number; adherence: number; slug: string; initials: string; color: string; therapist_id: string; caregiver_ids: string[]; organization_id: string; last_practice?: string | null };
-const getChildProfile = (slug?: string) => slug ? getLiveChildren().find(child => child.id === slug || child.slug === slug) || getSelectedLiveChild() : getSelectedLiveChild();
+const getChildProfile = (slug?: string) => slug ? findLiveChild(slug) : getSelectedLiveChild();
 const getSelectedChildFromLocation = () => {
   if (typeof window === "undefined") return "";
-  return window.location.pathname.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1]?.toLowerCase() || getSelectedLiveChild()?.slug || "";
+  return window.location.pathname.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1]?.toLowerCase() || getSelectedLiveChild()?.id || "";
 };
 const getSelectedChildProfile = () => getSelectedLiveChild();
 const setSelectedChild = (slug: string) => { const child = getChildProfile(slug); if (child) setSelectedLiveChild(child.id); };
@@ -166,6 +167,23 @@ function BrandMark({ light = false, textOnly = false }: { light?: boolean; textO
   );
 }
 
+function WorkspaceSwitcher({ mobile = false }: { mobile?: boolean }) {
+  const profile = getStoredProfile();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  if (!profile?.available_roles?.includes("therapist") || !profile.available_roles.includes("caregiver")) return null;
+  const target = profile.role === "therapist" ? "caregiver" : "therapist";
+  const change = async () => {
+    setBusy(true); setError("");
+    try { const next = await switchWorkspace(target); window.location.replace(roleDestination(next.role)); }
+    catch (err) { setError(err instanceof Error ? err.message : "Unable to switch workspace."); setBusy(false); }
+  };
+  return <div className={mobile ? "p-2" : "px-5 pb-4"}>
+    <button disabled={busy} onClick={() => void change()} className={`w-full rounded-xl border px-3 py-2 text-left text-xs font-bold ${mobile ? "border-[#d8dfdc]" : "border-[#f9edcf]/25 text-[#f9edcf]"}`}>{busy ? "Switching…" : `Switch to ${target} workspace`}</button>
+    {error && <p role="alert" className={`mt-2 text-xs ${mobile ? "text-[#a44f40]" : "text-[#f8c968]"}`}>{error}</p>}
+  </div>;
+}
+
 function Sidebar({ role = "therapist" }: { role?: "therapist" | "caregiver" | "child" }) {
   const [location] = useLocation();
   const [realtimeStatus, setRealtimeStatus] = useState("connecting");
@@ -192,10 +210,10 @@ function Sidebar({ role = "therapist" }: { role?: "therapist" | "caregiver" | "c
           ]
         : [
           { label: "Overview", href: "/app/therapist/dashboard", icon: Home },
-          { label: "My children", href: `/app/therapist/children/${selectedChild.slug}`, icon: Users },
-          { label: "Practice plans", href: `/app/therapist/plans?child=${selectedChild.slug}`, icon: ClipboardCheck },
-          { label: "Word library", href: `/app/therapist/library?child=${selectedChild.slug}`, icon: BookOpen },
-           { label: "Review queue", href: `/app/therapist/review?child=${selectedChild.slug}`, icon: Ear },
+          { label: "My children", href: "/app/therapist/children", icon: Users },
+          { label: "Practice plans", href: `/app/therapist/plans?child=${selectedChild.id}`, icon: ClipboardCheck },
+          { label: "Word library", href: `/app/therapist/library?child=${selectedChild.id}`, icon: BookOpen },
+           { label: "Review queue", href: `/app/therapist/review?child=${selectedChild.id}`, icon: Ear },
         ];
   return (
     <aside className="sb-sidebar flex min-h-dvh flex-col py-6">
@@ -224,6 +242,7 @@ function Sidebar({ role = "therapist" }: { role?: "therapist" | "caregiver" | "c
         </div>
       )}
 
+      <WorkspaceSwitcher />
       <nav className="flex-1">
         {links.map(({ label, href, icon: Icon }) => {
           const active = location.startsWith(href.split("?")[0]);
@@ -236,7 +255,7 @@ function Sidebar({ role = "therapist" }: { role?: "therapist" | "caregiver" | "c
 <button onClick={() => window.location.href = role === "therapist" ? "/app/therapist/review" : "/app/caregiver/dashboard"} className="text-xs font-bold text-[#f8c968]" data-testid="button-contact-support">{role === "therapist" ? "Open review queue" : "Open dashboard"} <ArrowRight className="ml-1 inline" size={13} /></button>
       </div>
       <div className="mt-6 border-t border-[#f9edcf]/10 px-5 pt-5">
-        <div className="flex items-center gap-3"><Avatar initials={profileName.split(" ").map(part => part[0]).join("").slice(0, 2).toUpperCase() || "PP"} color="#dc937e" size="sm" /><div className="min-w-0"><p className="truncate text-xs font-bold text-[#f9edcf]">{profileName}</p><p className="text-[10px] text-[#f9edcf]/45">{role === "caregiver" ? "Caregiver" : role === "child" ? "Child" : "Speech team"}</p></div><button onClick={() => { signOut(); window.location.href = "/login"; }} className="ml-auto text-[#f9edcf]/45 hover:text-[#f9edcf]" aria-label="Sign out" title="Sign out" data-testid="button-account-menu"><LogIn size={17} /></button></div>
+        <div className="flex items-center gap-3"><Avatar initials={profileName.split(" ").map(part => part[0]).join("").slice(0, 2).toUpperCase() || "PP"} color="#dc937e" size="sm" /><div className="min-w-0"><p className="truncate text-xs font-bold text-[#f9edcf]">{profileName}</p>{profile?.username && <p title={profile.username} className="truncate text-[10px] text-[#f9edcf]/60">@{profile.username}</p>}<p className="text-[10px] text-[#f9edcf]/45">{role === "caregiver" ? "Caregiver" : role === "child" ? "Child" : "Speech team"}</p></div><button onClick={() => { signOut(); window.location.href = "/login"; }} className="ml-auto text-[#f9edcf]/45 hover:text-[#f9edcf]" aria-label="Sign out" title="Sign out" data-testid="button-account-menu"><LogIn size={17} /></button></div>
       </div>
     </aside>
   );
@@ -250,8 +269,8 @@ function MobileTop({ role = "therapist" }: { role?: "therapist" | "caregiver" | 
     ? [{ label: "Home", href: "/app/caregiver/dashboard" }, { label: `${selectedChild.name.split(" ")[0]}'s practice`, href: "/app/child/practice" }, { label: "Messages", href: "/app/caregiver/messages" }]
     : role === "child"
       ? [{ label: "Home", href: "/app/child/practice" }, { label: "Tongue Placements", href: "/app/child/tongue-placement" }, { label: "Messages", href: "/app/caregiver/messages" }]
-      : [{ label: "Overview", href: "/app/therapist/dashboard" }, { label: "My children", href: `/app/therapist/children/${selectedChild.slug}` }, { label: "Practice plans", href: "/app/therapist/plans" }, { label: "Review queue", href: "/app/therapist/review" }];
-  return <div className="sb-mobile-top relative items-center justify-between border-b border-[hsl(var(--border))] bg-[hsl(var(--card))] px-4 py-3"><BrandMark />{linkedChildren.length > 1 && <select className="mx-2 min-w-0 flex-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-2 py-1.5 text-xs font-bold" value={selectedChild.id} onChange={event => { const next = linkedChildren.find(child => child.id === event.target.value); if (next) setSelectedLiveChild(next.id); }} data-testid="select-switch-child-mobile">{linkedChildren.map(child => <option key={child.id} value={child.id}>{child.name}</option>)}</select>}<button onClick={() => setOpen(!open)} className="rounded-lg p-2 hover:bg-[hsl(var(--muted))]" aria-label="Open navigation" data-testid="button-mobile-menu">{open ? <X size={20} /> : <Menu size={20} />}</button>{open && <nav className="absolute left-3 right-3 top-[calc(100%+8px)] z-30 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2 shadow-xl">{links.map(link => <Link key={link.label} href={link.href} onClick={() => setOpen(false)} className="block rounded-xl px-4 py-3 text-sm font-semibold hover:bg-[hsl(var(--muted))]">{link.label}</Link>)}<button onClick={() => { signOut(); setOpen(false); window.location.href = "/login"; }} className="mt-1 w-full rounded-xl px-4 py-3 text-left text-sm font-semibold text-[#bf5b49] hover:bg-[hsl(var(--muted))]" data-testid="button-mobile-signout">Sign out</button></nav>}</div>;
+      : [{ label: "Overview", href: "/app/therapist/dashboard" }, { label: "My children", href: "/app/therapist/children" }, { label: "Practice plans", href: "/app/therapist/plans" }, { label: "Review queue", href: "/app/therapist/review" }];
+  return <div className="sb-mobile-top relative items-center justify-between border-b border-[hsl(var(--border))] bg-[hsl(var(--card))] px-4 py-3"><BrandMark />{linkedChildren.length > 1 && <select className="mx-2 min-w-0 flex-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-2 py-1.5 text-xs font-bold" value={selectedChild.id} onChange={event => { const next = linkedChildren.find(child => child.id === event.target.value); if (next) setSelectedLiveChild(next.id); }} data-testid="select-switch-child-mobile">{linkedChildren.map(child => <option key={child.id} value={child.id}>{child.name}</option>)}</select>}<button onClick={() => setOpen(!open)} className="rounded-lg p-2 hover:bg-[hsl(var(--muted))]" aria-label="Open navigation" data-testid="button-mobile-menu">{open ? <X size={20} /> : <Menu size={20} />}</button>{open && <nav className="absolute left-3 right-3 top-[calc(100%+8px)] z-30 rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-2 shadow-xl"><WorkspaceSwitcher mobile />{links.map(link => <Link key={link.label} href={link.href} onClick={() => setOpen(false)} className="block rounded-xl px-4 py-3 text-sm font-semibold hover:bg-[hsl(var(--muted))]">{link.label}</Link>)}<button onClick={() => { signOut(); setOpen(false); window.location.href = "/login"; }} className="mt-1 w-full rounded-xl px-4 py-3 text-left text-sm font-semibold text-[#bf5b49] hover:bg-[hsl(var(--muted))]" data-testid="button-mobile-signout">Sign out</button></nav>}</div>;
 }
 
 function GuidanceBubble() {
@@ -334,7 +353,10 @@ function LoginPage() {
   const [name, setName] = useState("");
   const [username, setUsername] = useState("");
   const [therapistInviteCode, setTherapistInviteCode] = useState("");
+  const [inviteRequired, setInviteRequired] = useState<boolean | null>(null);
+  const [duplicateAccount, setDuplicateAccount] = useState(false);
   const [registrationRole, setRegistrationRole] = useState<"caregiver" | "therapist">("caregiver");
+  const inviteMode = inviteFieldMode(registrationRole, inviteRequired);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -350,13 +372,28 @@ function LoginPage() {
     }
   }, [location]);
 
+  useEffect(() => {
+    if (mode !== "register" || registrationRole !== "therapist") return;
+    let active = true;
+    setInviteRequired(null);
+    getRegistrationOptions().then(options => { if (active) setInviteRequired(options.therapist_invite_required); })
+      .catch(() => { if (active) setInviteRequired(null); });
+    return () => { active = false; };
+  }, [mode, registrationRole]);
+
   const submit = async () => {
-    setError("");
+    if (loading) return;
+    setError(""); setDuplicateAccount(false);
+    if (!email.trim() || !password) { setError("Enter your email or username and password."); return; }
     if (mode === "register") {
       if (!name.trim() || !email.trim() || !password) {
         setError("Please fill in your name, email, and password.");
         return;
       }
+      if (name.trim().length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) { setError("Enter a valid name and email address."); return; }
+      if (username.trim() && !/^[A-Za-z0-9_.-]{3,80}$/.test(username.trim())) { setError("Username must be 3–80 characters using letters, numbers, dots, underscores or hyphens."); return; }
+      if (inviteMode === "required" && !therapistInviteCode.trim()) { setError("Your clinic requires an invitation code."); return; }
+      if (password.length < 8) { setError("Password must contain at least 8 characters."); return; }
       if (password !== confirmPassword) {
         setError("Passwords do not match.");
         return;
@@ -366,10 +403,11 @@ function LoginPage() {
     setLoading(true);
     try {
       const profile = mode === "register"
-        ? await signUp({ name: name.trim(), email: email.trim(), password, role: registrationRole, username: username.trim() || undefined, therapistInviteCode: registrationRole === "therapist" ? therapistInviteCode.trim() || undefined : undefined })
+        ? await signUp({ name: name.trim(), email: email.trim(), password, role: registrationRole, username: username.trim() || undefined, therapistInviteCode: inviteMode !== "hidden" ? therapistInviteCode.trim() || undefined : undefined })
         : await signIn(email.trim(), password);
       window.location.replace(roleDestination(profile.role));
     } catch (err) {
+      setDuplicateAccount(mode === "register" && err instanceof ApiError && err.status === 409);
       setError(err instanceof Error ? err.message : (mode === "register" ? "Unable to create account" : "Unable to sign in"));
     } finally {
       setLoading(false);
@@ -411,23 +449,24 @@ function LoginPage() {
           <div className="mb-10 lg:hidden"><BrandMark /></div>
           <div className="sb-kicker mb-3 text-[#d8634f]">Sound Buddy · account access</div>
           <div className="mb-6 flex rounded-full bg-[#f5f1e9] p-1">
-            <button type="button" onClick={() => setMode("login")} className={`flex-1 rounded-full px-4 py-2 text-sm font-semibold ${mode === "login" ? "bg-[#245c55] text-[#fff8ec]" : "text-[#3b4d49]"}`}>Sign in</button>
-            <button type="button" onClick={() => setMode("register")} className={`flex-1 rounded-full px-4 py-2 text-sm font-semibold ${mode === "register" ? "bg-[#245c55] text-[#fff8ec]" : "text-[#3b4d49]"}`}>Create account</button>
+            <button type="button" onClick={() => { setMode("login"); setError(""); setDuplicateAccount(false); }} className={`flex-1 rounded-full px-4 py-2 text-sm font-semibold ${mode === "login" ? "bg-[#245c55] text-[#fff8ec]" : "text-[#3b4d49]"}`}>Sign in</button>
+            <button type="button" onClick={() => { setMode("register"); setError(""); setDuplicateAccount(false); }} className={`flex-1 rounded-full px-4 py-2 text-sm font-semibold ${mode === "register" ? "bg-[#245c55] text-[#fff8ec]" : "text-[#3b4d49]"}`}>Create account</button>
           </div>
           <h2 className="sb-display text-4xl font-semibold text-[#203d3a]">{mode === "login" ? "Welcome back." : "Create your space."}</h2>
-          <p className="mt-3 text-sm leading-6 text-[#66746f]">{mode === "login" ? "Use your Sound Buddy account email and password." : "Create a username, choose a role, and start practicing with your care team."}</p>
+          <p className="mt-3 text-sm leading-6 text-[#66746f]">{mode === "login" ? "Sign in with your email or username. If your therapist account is linked as a caregiver, you can switch workspaces after signing in." : "Create a username, choose a role, and start practicing with your care team."}</p>
           <div className="mt-8 space-y-4">
             {mode === "register" && <>
               <label className="block"><span className="sb-kicker mb-2 block">Full name</span><input className="sb-input" type="text" value={name} onChange={event => setName(event.target.value)} /></label>
-              <label className="block"><span className="sb-kicker mb-2 block">Username</span><input className="sb-input" type="text" value={username} onChange={event => setUsername(event.target.value)} placeholder="Optional - defaults to your email prefix" /></label>
+              <label className="block"><span className="sb-kicker mb-2 block">Username</span><input className="sb-input" type="text" value={username} onChange={event => setUsername(event.target.value)} placeholder="Optional — generated automatically" /></label>
               <label className="block"><span className="sb-kicker mb-2 block">Account type</span><select className="sb-input" value={registrationRole} onChange={event => setRegistrationRole(event.target.value as "caregiver" | "therapist")}><option value="caregiver">Caregiver</option><option value="therapist">Therapist</option></select></label>
-              {registrationRole === "therapist" && <label className="block"><span className="sb-kicker mb-2 block">Clinic invitation code</span><input className="sb-input" type="password" autoComplete="off" value={therapistInviteCode} onChange={event => setTherapistInviteCode(event.target.value)} placeholder="Provided by your clinic" /></label>}
+              {inviteMode !== "hidden" && <label className="block"><span className="sb-kicker mb-2 block">{inviteMode === "required" ? "Clinic invitation code (required)" : "Clinic invitation code (if required by your clinic)"}</span><input className="sb-input" type="password" autoComplete="off" value={therapistInviteCode} onChange={event => setTherapistInviteCode(event.target.value)} placeholder="Provided by your clinic" /></label>}
+              {registrationRole === "therapist" && inviteRequired === false && <p className="text-xs text-[#66746f]">No invitation code required. Use this workspace only for authorized care or synthetic practice.</p>}
             </>}
-            <label className="block"><span className="sb-kicker mb-2 block">Email</span><input className="sb-input" type="email" autoComplete="email" value={email} onChange={event => setEmail(event.target.value)} /></label>
+            <label className="block"><span className="sb-kicker mb-2 block">{mode === "login" ? "Email or username" : "Email"}</span><input className="sb-input" type={mode === "login" ? "text" : "email"} autoComplete={mode === "login" ? "username" : "email"} value={email} onChange={event => setEmail(event.target.value)} /></label>
             <label className="block"><span className="sb-kicker mb-2 block">Password</span><input className="sb-input" type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} value={password} onChange={event => setPassword(event.target.value)} onKeyDown={event => { if (event.key === "Enter") submit(); }} /></label>
             {mode === "register" && <label className="block"><span className="sb-kicker mb-2 block">Confirm password</span><input className="sb-input" type="password" autoComplete="new-password" value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} onKeyDown={event => { if (event.key === "Enter") submit(); }} /></label>}
           </div>
-          {error && <div role="alert" className="mt-4 rounded-xl bg-[#fcede7] p-3 text-sm font-semibold text-[#a44f40]">{error}</div>}
+          {error && <div role="alert" className="mt-4 rounded-xl bg-[#fcede7] p-3 text-sm font-semibold text-[#a44f40]">{error}{duplicateAccount && <button type="button" className="mt-3 block underline" onClick={() => { setMode("login"); setPassword(""); setConfirmPassword(""); setError(""); setDuplicateAccount(false); }}>Sign in instead</button>}</div>}
           <button onClick={submit} disabled={loading || !email || !password || (mode === "register" && (!name || !password || !confirmPassword))} className="sb-button sb-button-primary mt-6 w-full py-3.5" data-testid="button-live-signin">{loading ? (mode === "register" ? "Creating account…" : "Signing in…") : (mode === "register" ? "Create account" : "Sign in")} <ArrowRight size={16} /></button>
           <p className="mt-6 text-center text-[11px] leading-5 text-[#8a918c]">Account access is protected by role-based permissions.</p>
         </div>
@@ -436,8 +475,10 @@ function LoginPage() {
   );
 }
 
-function TherapistDashboard() {
-  const [children, setChildren] = useState<LiveChildShape[]>([]);
+function TherapistDashboard({ directory = false }: { directory?: boolean }) {
+  const [children, setChildren] = useState<LiveChildShape[]>(getLiveChildren);
+  const [search, setSearch] = useState("");
+  const [reviewError, setReviewError] = useState("");
   const [review, setReview] = useState<Array<{ child: LiveChildShape; priority: string; reviewDate?: string | null }>>([]);
   const [loading, setLoading] = useState(true);
   const [showChildForm, setShowChildForm] = useState(false);
@@ -449,20 +490,22 @@ function TherapistDashboard() {
   const [savingChild, setSavingChild] = useState(false);
   const [error, setError] = useState("");
   const load = async () => {
-    try {
-      const [caseload, queue] = await Promise.all([
-        apiFetch<LiveChildShape[]>("/api/therapists/me/caseload"),
-        apiFetch<Array<{ child: LiveChildShape; priority: string; reviewDate?: string | null }>>("/api/review-queue"),
-      ]);
-      setChildren(caseload.map(normalizeLiveChild)); setReview(queue.map((item, index) => ({ ...item, child: normalizeLiveChild(item.child, index) }))); setError("");
-    } catch (err) { setError(err instanceof Error ? err.message : "Unable to load your caseload."); }
-    finally { setLoading(false); }
+    setLoading(true); setError(""); setReviewError("");
+    const caseload = apiFetch<LiveChildShape[]>("/api/therapists/me/caseload").then(rows => {
+      const next = rows.map(normalizeLiveChild); setChildren(next); setLiveChildren(next);
+    }).catch(err => setError(err instanceof Error ? err.message : "Unable to load your caseload."));
+    const queue = directory ? Promise.resolve() : apiFetch<Array<{ child: LiveChildShape; priority: string; reviewDate?: string | null }>>("/api/review-queue")
+      .then(rows => setReview(rows.map((item, index) => ({ ...item, child: normalizeLiveChild(item.child, index) }))))
+      .catch(err => setReviewError(err instanceof Error ? err.message : "Unable to load review queue."));
+    await Promise.all([caseload, queue]); setLoading(false);
   };
-  useEffect(() => { void load(); const sync = () => void load(); window.addEventListener("sound-buddy-realtime", sync); return () => window.removeEventListener("sound-buddy-realtime", sync); }, []);
+  useEffect(() => { void load(); const sync = () => void load(); window.addEventListener("sound-buddy-realtime", sync); return () => window.removeEventListener("sound-buddy-realtime", sync); }, [directory]);
   const createChild = async () => {
     const name = childName.trim();
     const age = Number(childAge);
-    if (name.length < 2 || age < 1 || age > 18) { setError("Enter a child name and an age from 1 to 18."); return; }
+    if (name.length < 2 || !Number.isInteger(age) || age < 1 || age > 18) { setError("Enter a child name and a whole-number age from 1 to 18."); return; }
+    if (Boolean(childUsername.trim()) !== Boolean(childPassword)) { setError("Enter both a child username and password, or leave both blank."); return; }
+    if (childUsername.trim() && (childUsername.trim().length < 3 || childPassword.length < 8)) { setError("Child username must be at least 3 characters and password at least 8."); return; }
     setSavingChild(true); setError("");
     try {
       await apiFetch("/api/children", { method: "POST", body: JSON.stringify({ name, age, caregiver_ids: [], caregiver_email: caregiverEmail.trim() || undefined, child_username: childUsername.trim() || undefined, child_password: childPassword || undefined }) });
@@ -472,69 +515,167 @@ function TherapistDashboard() {
   };
   const avg = children.length ? Math.round(children.reduce((sum, c) => sum + c.mastery, 0) / children.length) : 0;
   const avgAdherence = children.length ? Math.round(children.reduce((sum, c) => sum + c.adherence, 0) / children.length) : 0;
-  return <AppShell><main className="sb-content"><TopBar eyebrow={`${todayLabel()} · live care workspace`} title="Good morning." action={<div className="flex gap-2"><button onClick={() => setShowChildForm(current => !current)} className="sb-button sb-button-outline"><Plus size={16} /> <span className="hidden sm:inline">Add child</span></button><Link href="/app/therapist/plans" className="sb-button sb-button-primary"><Plus size={16} /> <span className="hidden sm:inline">New plan</span></Link></div>} />
+  return <AppShell><main className="sb-content"><TopBar eyebrow={`${todayLabel()} · live care workspace`} title={directory ? "My children" : "Your care workspace"} action={<div className="flex gap-2"><button onClick={() => setShowChildForm(current => !current)} className="sb-button sb-button-outline"><Plus size={16} /> <span className="hidden sm:inline">Add child</span></button><Link href="/app/therapist/plans" className="sb-button sb-button-primary"><Plus size={16} /> <span className="hidden sm:inline">New plan</span></Link></div>} />
     {showChildForm && <section className="sb-card mb-6 p-5 sm:p-6"><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5 lg:items-end"><label><span className="sb-kicker mb-2 block">Child name</span><input className="sb-input" value={childName} onChange={event => setChildName(event.target.value)} autoFocus /></label><label><span className="sb-kicker mb-2 block">Age</span><input className="sb-input" type="number" min="1" max="18" value={childAge} onChange={event => setChildAge(event.target.value)} /></label><label><span className="sb-kicker mb-2 block">Caregiver email</span><input className="sb-input" type="email" value={caregiverEmail} onChange={event => setCaregiverEmail(event.target.value)} /></label><label><span className="sb-kicker mb-2 block">Child username</span><input className="sb-input" value={childUsername} onChange={event => setChildUsername(event.target.value)} /></label><label><span className="sb-kicker mb-2 block">Child password</span><input className="sb-input" type="password" minLength={8} value={childPassword} onChange={event => setChildPassword(event.target.value)} /></label><button onClick={() => void createChild()} disabled={savingChild} className="sb-button sb-button-primary lg:col-span-5">{savingChild ? "Saving…" : "Create child"}</button></div></section>}
-    {error && <div role="alert" className="mb-6 rounded-xl bg-[#fcede7] p-4 text-sm font-semibold text-[#a44f40]">{error}</div>}
-    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"><StatCard label="Active children" value={loading ? "—" : String(children.length)} hint="live caseload" color="teal" icon={Users} /><StatCard label="To review" value={loading ? "—" : String(review.length)} hint="backend priority" color="coral" icon={Ear} /><StatCard label="Avg. mastery" value={loading ? "—" : `${avg}%`} hint="current" color="gold" icon={TrendingUp} /><StatCard label="Practice rhythm" value={loading ? "—" : `${avgAdherence}%`} hint="this week" color="teal" icon={Zap} /></div>
-    <div className="mt-10 grid gap-6 xl:grid-cols-[1.25fr_.75fr]"><section><div className="mb-4 flex items-end justify-between"><div><div className="sb-kicker">Your attention, in order</div><h2 className="sb-display mt-1 text-2xl font-semibold">Caseload priorities</h2></div><Link href="/app/therapist/review" className="text-xs font-bold text-[#bf5b49]">See all <ArrowRight className="ml-1 inline" size={13} /></Link></div>{review.length ? <div className="space-y-3">{review.slice(0,5).map((item, i) => <Link key={item.child.id} href={`/app/therapist/children/${item.child.slug}`} className="sb-card sb-card-lift flex items-center gap-4 p-4"><Avatar initials={item.child.initials} color={item.child.color} size="sm" /><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><strong className="text-sm">{item.child.name}</strong><span className="rounded-full bg-[#fcede7] px-2 py-1 text-[10px] font-bold text-[#bf5b49]">{item.priority}</span></div><p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">Mastery {Math.round(item.child.mastery)}% · adherence {Math.round(item.child.adherence)}%</p></div><ChevronRight size={16} /></Link>)}</div> : <div className="sb-card p-8 text-center"><Check className="mx-auto text-[#286b62]"/><p className="mt-3 text-sm font-semibold">Nothing needs review right now.</p></div>}</section>
-    <aside className="sb-card p-6"><div className="sb-kicker">Live caseload</div><h2 className="sb-display mt-1 text-2xl font-semibold">Children</h2><div className="mt-6 space-y-3">{children.slice(0,6).map(child => <Link key={child.id} href={`/app/therapist/children/${child.id}`} onClick={() => setSelectedLiveChild(child.id)} className="flex items-center gap-3 rounded-xl p-2 hover:bg-[#f5f1e9]"><Avatar initials={child.initials} color={child.color} size="sm"/><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{child.name}</p><p className="text-xs text-[hsl(var(--muted-foreground))]">{Math.round(child.mastery)}% mastery</p></div><ChevronRight size={14}/></Link>)}{!children.length && !loading && <p className="text-sm text-[hsl(var(--muted-foreground))]">No children are assigned to this account.</p>}</div></aside></div>
+    {error && <div role="alert" className="mb-6 rounded-xl bg-[#fcede7] p-4 text-sm font-semibold text-[#a44f40]">{error} <button className="underline" onClick={() => void load()}>Refresh</button></div>}
+    {!directory && <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"><StatCard label="Active children" value={loading ? "—" : String(children.length)} hint="live caseload" color="teal" icon={Users} /><StatCard label="To review" value={loading ? "—" : String(review.length)} hint="backend priority" color="coral" icon={Ear} /><StatCard label="Avg. mastery" value={loading ? "—" : `${avg}%`} hint="current" color="gold" icon={TrendingUp} /><StatCard label="Practice rhythm" value={loading ? "—" : `${avgAdherence}%`} hint="this week" color="teal" icon={Zap} /></div>}
+    <div className={`mt-10 grid gap-6 ${directory ? "" : "xl:grid-cols-[1.25fr_.75fr]"}`}>{!directory && <section><div className="mb-4 flex items-end justify-between"><div><div className="sb-kicker">Your attention, in order</div><h2 className="sb-display mt-1 text-2xl font-semibold">Caseload priorities</h2></div><Link href="/app/therapist/review" className="text-xs font-bold text-[#bf5b49]">See all <ArrowRight className="ml-1 inline" size={13} /></Link></div>{reviewError ? <div role="alert" className="sb-card p-5 text-sm text-[#a44f40]">{reviewError}</div> : loading ? <p>Loading review queue…</p> : review.length ? <div className="space-y-3">{review.slice(0,5).map((item, i) => <Link key={item.child.id} href={`/app/therapist/children/${item.child.id}`} className="sb-card sb-card-lift flex items-center gap-4 p-4"><Avatar initials={item.child.initials} color={item.child.color} size="sm" /><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><strong className="text-sm">{item.child.name}</strong><span className="rounded-full bg-[#fcede7] px-2 py-1 text-[10px] font-bold text-[#bf5b49]">{item.priority}</span></div><p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">Mastery {Math.round(item.child.mastery)}% · adherence {Math.round(item.child.adherence)}%</p></div><ChevronRight size={16} /></Link>)}</div> : <div className="sb-card p-8 text-center"><Check className="mx-auto text-[#286b62]"/><p className="mt-3 text-sm font-semibold">Nothing needs review right now.</p></div>}</section>}
+    <aside className="sb-card p-6"><div className="sb-kicker">Live caseload</div><h2 className="sb-display mt-1 text-2xl font-semibold">Children</h2>{directory ? <input className="sb-input mt-4" aria-label="Search children" placeholder="Search by name…" value={search} onChange={e => setSearch(e.target.value)} /> : <Link href="/app/therapist/children" className="mt-3 inline-block text-sm font-bold text-[#286b62]">View all children <ArrowRight size={14} className="inline"/></Link>}<div className="mt-6 space-y-3">{(directory ? children.filter(child => child.name.toLowerCase().includes(search.trim().toLowerCase())) : children.slice(0,6)).map(child => <Link key={child.id} href={`/app/therapist/children/${child.id}`} onClick={() => setSelectedLiveChild(child.id)} className="flex items-center gap-3 rounded-xl p-2 hover:bg-[#f5f1e9]"><Avatar initials={child.initials} color={child.color} size="sm"/><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{child.name}</p><p className="text-xs text-[hsl(var(--muted-foreground))]">{Math.round(child.mastery)}% mastery</p></div><ChevronRight size={14}/></Link>)}{loading && <p role="status" className="text-sm">Loading children…</p>}{!children.length && !loading && !error && <div className="text-sm"><p>No children are assigned to this account yet.</p><button className="sb-button sb-button-primary mt-3" onClick={() => setShowChildForm(true)}><Plus size={14}/> Add your first child</button></div>}{directory && children.length > 0 && !children.some(child => child.name.toLowerCase().includes(search.trim().toLowerCase())) && <p className="text-sm">No matching children.</p>}</div></aside></div>
   </main></AppShell>;
 }
 
 
-function ChildProfile() {
-  const [location, setLocation] = useLocation();
-  const childSlug = (location.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1] || defaultChildSlug).toLowerCase();
-  const [child, setChild] = useState<LiveChildShape | undefined>(() => getChildProfile(childSlug));
+function ChildProfile({ childId }: { childId: string }) {
+  const [, setLocation] = useLocation();
+  const search = useSearch();
+  const [child, setChild] = useState<LiveChildShape | null>(null);
   const [profileProgress, setProfileProgress] = useState<{ mastery: number; adherence: number } | null>(null);
-  const queryTab = location.split("tab=")[1];
-  const [tab, setTab] = useState(queryTab || "overview");
+  const [error, setError] = useState("");
+  const [progressError, setProgressError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [retry, setRetry] = useState(0);
+  const tabs = ["overview", "plan", "attempts", "progress", "notes", "messages", "care-team"];
+  const queryTab = new URLSearchParams(search).get("tab");
+  const tab = queryTab && tabs.includes(queryTab) ? queryTab : "overview";
   useEffect(() => {
+    let active = true;
     const refresh = async () => {
-      const current = getChildProfile(childSlug);
-      const resolved = current || (await apiFetch<LiveChildShape[]>("/api/therapists/me/caseload").then(rows => { const liveRows = rows.map(normalizeLiveChild); setLiveChildren(liveRows); return liveRows.find(item => item.slug === childSlug); }).catch(() => undefined));
-      if (resolved) {
-        void apiFetch<Partial<LiveChildShape>>(`/api/children/${resolved.id}`).then(next => setChild({ ...resolved, ...next })).catch(() => setChild(resolved));
-        void apiFetch<{ mastery: number; adherence: number }>(`/api/children/${resolved.id}/progress`).then(setProfileProgress).catch(() => setProfileProgress(null));
-      } else setChild(undefined);
+      try {
+        const rows = (await apiFetch<LiveChildShape[]>("/api/therapists/me/caseload")).map(normalizeLiveChild);
+        if (!active) return;
+        setLiveChildren(rows);
+        const resolved = findLiveChild(childId);
+        if (!resolved) { setChild(null); setError("Child not found or no longer assigned to your account. Return to My children."); return; }
+        const next = await apiFetch<Partial<LiveChildShape>>(`/api/children/${resolved.id}`);
+        if (!active) return;
+        setSelectedLiveChild(resolved.id); setChild({ ...resolved, ...next }); setError("");
+        try { const progress = await apiFetch<{ mastery: number; adherence: number }>(`/api/children/${resolved.id}/progress`); if (active) { setProfileProgress(progress); setProgressError(""); } }
+        catch (err) { if (active) { setProfileProgress(null); setProgressError(err instanceof Error ? err.message : "Unable to load progress."); } }
+      } catch (err) { if (active) { setChild(null); setError(err instanceof Error ? err.message : "Unable to load this child."); } }
+      finally { if (active) setLoading(false); }
     };
     void refresh();
     const sync = () => void refresh();
     window.addEventListener("sound-buddy-realtime", sync);
-    return () => window.removeEventListener("sound-buddy-realtime", sync);
-  }, [childSlug]);
-  if (!child) return <AppShell><main className="sb-content"><div className="sb-card p-8">No child selected.</div></main></AppShell>;
+    return () => { active = false; window.removeEventListener("sound-buddy-realtime", sync); };
+  }, [childId, retry]);
+  if (!child) return <AppShell><main className="sb-content"><div className="sb-card p-8"><p role={error ? "alert" : "status"}>{loading ? "Loading child profile…" : error || "Child not found."}</p><Link href="/app/therapist/children" className="sb-button sb-button-primary mt-4">My children</Link>{!loading && <button className="sb-button sb-button-outline ml-2" onClick={() => { setLoading(true); setRetry(n => n+1); }}>Retry</button>}</div></main></AppShell>;
   const currentMastery = Math.round(profileProgress?.mastery ?? child.mastery);
   const currentAdherence = Math.round(profileProgress?.adherence ?? child.adherence);
-  const tabs = ["overview", "plan", "attempts", "progress", "notes", "messages", "care-team"];
   const tabLabels: Record<string, string> = { "care-team": "Care team" };
-  const setTabAndUrl = (next: string) => { setTab(next); setLocation(`/app/therapist/children/${child.slug}?tab=${next}`); };
-  return <AppShell><main className="sb-content"><div className="mb-7 flex items-center gap-2 text-xs font-semibold text-[hsl(var(--muted-foreground))]"><Link href="/app/therapist/dashboard" className="hover:text-[hsl(var(--foreground))]" data-testid="link-back-dashboard">Overview</Link><ChevronRight size={14} /><span>{child.name}</span></div><section className="sb-card overflow-hidden"><div className="bg-[#245c55] px-6 py-7 text-[#fff8ec] sm:px-8"><div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-center"><div className="flex items-center gap-4"><Avatar initials={child.initials} color={child.color} size="lg" /><div><div className="flex flex-wrap items-center gap-2"><h1 className="sb-display text-3xl font-semibold">{child.name}</h1><span className="rounded-full bg-[#f8c968] px-2 py-1 text-[10px] font-bold text-[#203d3a]">Active plan</span></div><p className="mt-1 text-sm text-[#fff8ec]/60">Age {child.age} · Active therapist-guided plan</p></div></div><div className="flex gap-2"><Link href="/app/child/practice" className="sb-button bg-[#f8c968] text-[#203d3a]" data-testid="link-child-practice"><Play size={15} fill="currentColor" /> Practice mode</Link></div></div><div className="mt-7 grid max-w-xl grid-cols-3 gap-5 border-t border-[#fff8ec]/15 pt-5"><div><div className="text-2xl font-bold">{currentMastery}%</div><div className="mt-1 text-[10px] uppercase tracking-wider text-[#fff8ec]/50">Mastery</div></div><div><div className="text-2xl font-bold">{currentAdherence}%</div><div className="mt-1 text-[10px] uppercase tracking-wider text-[#fff8ec]/50">Adherence</div></div><div><div className="text-2xl font-bold">—</div><div className="mt-1 text-[10px] uppercase tracking-wider text-[#fff8ec]/50">Since start</div></div></div></div><div className="flex gap-1 overflow-x-auto border-b border-[hsl(var(--border))] px-4 py-2 sm:px-7">{tabs.map(t => <button key={t} onClick={() => setTabAndUrl(t)} className={`whitespace-nowrap rounded-lg px-3 py-2.5 text-xs font-bold capitalize ${tab === t ? "bg-[#e0efeb] text-[#286b62]" : "text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))]"}`} data-testid={`button-tab-${t}`}>{tabLabels[t] || t}</button>)}</div><div className="p-6 sm:p-8">{tab === "overview" && <ChildOverview child={child} setTab={setTabAndUrl} />}{tab === "plan" && <PlanSnapshot />}{tab === "attempts" && <Attempts />}{tab === "progress" && <ProgressView />}{tab === "notes" && <Notes />}{tab === "messages" && <Messages />}{tab === "care-team" && <CareTeam />}</div></section></main></AppShell>;
+  const setTabAndUrl = (next: string) => setLocation(`/app/therapist/children/${child.id}?tab=${next}`);
+  return <AppShell><main className="sb-content"><div className="mb-7 flex items-center gap-2 text-xs font-semibold text-[hsl(var(--muted-foreground))]"><Link href="/app/therapist/children" className="hover:text-[hsl(var(--foreground))]" data-testid="link-back-dashboard">My children</Link><ChevronRight size={14} /><span>{child.name}</span></div><section className="sb-card overflow-hidden"><div className="bg-[#245c55] px-6 py-7 text-[#fff8ec] sm:px-8"><div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-center"><div className="flex items-center gap-4"><Avatar initials={child.initials} color={child.color} size="lg" /><div><div className="flex flex-wrap items-center gap-2"><h1 className="sb-display text-3xl font-semibold">{child.name}</h1><span className="rounded-full bg-[#f8c968] px-2 py-1 text-[10px] font-bold text-[#203d3a]">Active plan</span></div><p className="mt-1 text-sm text-[#fff8ec]/60">Age {child.age} · Active therapist-guided plan</p></div></div><div className="flex gap-2"><Link href={`/app/therapist/plans?child=${child.id}`} className="sb-button bg-[#f8c968] text-[#203d3a]"><ClipboardCheck size={15} /> Manage plan</Link></div></div><div className="mt-7 grid max-w-xl grid-cols-3 gap-5 border-t border-[#fff8ec]/15 pt-5"><div><div className="text-2xl font-bold">{currentMastery}%</div><div className="mt-1 text-[10px] uppercase tracking-wider text-[#fff8ec]/50">Mastery</div></div><div><div className="text-2xl font-bold">{currentAdherence}%</div><div className="mt-1 text-[10px] uppercase tracking-wider text-[#fff8ec]/50">Adherence</div></div><div><div className="text-2xl font-bold">—</div><div className="mt-1 text-[10px] uppercase tracking-wider text-[#fff8ec]/50">Since start</div></div></div></div><div className="flex gap-1 overflow-x-auto border-b border-[hsl(var(--border))] px-4 py-2 sm:px-7">{tabs.map(t => <button key={t} onClick={() => setTabAndUrl(t)} className={`whitespace-nowrap rounded-lg px-3 py-2.5 text-xs font-bold capitalize ${tab === t ? "bg-[#e0efeb] text-[#286b62]" : "text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))]"}`} data-testid={`button-tab-${t}`}>{tabLabels[t] || t}</button>)}</div><div className="p-6 sm:p-8">{progressError && <p role="alert" className="mb-4 text-sm text-[#a44f40]">{progressError}</p>}{tab === "overview" && <ChildOverview child={child} setTab={setTabAndUrl} />}{tab === "plan" && <PlanSnapshot />}{tab === "attempts" && <Attempts />}{tab === "progress" && <ProgressView />}{tab === "notes" && <Notes />}{tab === "messages" && <Messages />}{tab === "care-team" && <CareTeam />}</div></section></main></AppShell>;
 }
 
-function ChildOverview({ child, setTab }: { child: ReturnType<typeof getChildProfile>; setTab: (tab: string) => void }) {
+function ChildOverview({ child, setTab }: { child: LiveChildShape; setTab: (tab: string) => void }) {
   return <div className="grid gap-8 lg:grid-cols-[1.1fr_.9fr]"><div><div className="sb-kicker">Live practice data</div><h2 className="sb-display mt-1 text-2xl font-semibold">{child.name.split(" ")[0]} is building a practice rhythm.</h2><p className="mt-3 max-w-lg text-sm leading-6 text-[hsl(var(--muted-foreground))]">Progress and feedback update here after recorded practice.</p><div className="mt-7 grid grid-cols-2 gap-3"><div className="rounded-2xl bg-[#fbf0d2] p-4"><div className="flex items-center gap-2 text-[#a27020]"><Zap size={16} /><span className="text-xs font-bold">Practice status</span></div><p className="sb-display mt-4 text-2xl">Live updates</p><p className="mt-1 text-xs text-[#66746f]">Data comes from the care workspace.</p></div><div className="rounded-2xl bg-[#fcede7] p-4"><div className="flex items-center gap-2 text-[#bf5b49]"><Ear size={16} /><span className="text-xs font-bold">Review status</span></div><p className="sb-display mt-4 text-2xl">Care team</p><button onClick={() => setTab("attempts")} className="mt-1 text-xs font-bold text-[#bf5b49]" data-testid="button-review-maya-attempts">Listen to attempts <ArrowRight size={13} className="ml-1 inline" /></button></div></div></div><div className="rounded-2xl bg-[#f5f1e9] p-5"><div className="flex items-center justify-between"><div><div className="sb-kicker">Current goal</div><p className="sb-display mt-1 text-xl font-semibold">{child.mastery >= 75 ? "Current target" : "Target practice"}</p></div><span className="grid h-9 w-9 place-items-center rounded-xl bg-[#e0efeb] text-[#286b62]"><Target size={17} /></span></div><div className="mt-7 flex items-center gap-5"><ProgressRing value={Math.round(child.mastery)} label="mastery" /><div><p className="text-sm font-bold">Current mastery</p><p className="mt-1 text-xs leading-5 text-[hsl(var(--muted-foreground))]">Progress is updated after each recorded attempt.</p></div></div><button onClick={() => setTab("progress")} className="mt-6 text-xs font-bold text-[#286b62]" data-testid="button-see-progress">See progress details <ArrowRight size={13} className="ml-1 inline" /></button></div></div>;
 }
 
 function PlanSnapshot() {
   const selectedChild = getSelectedChildProfile();
   const [plan, setPlan] = useState<{ targets?: Array<{ sound: string; words: string[]; position: string }>; tier: string; cadence_per_week: number; review_date: string; cue: string } | null>(null);
-  useEffect(() => { apiFetch<typeof plan>(`/api/children/${selectedChild.id}/plan`).then(setPlan).catch(() => setPlan(null)); }, [selectedChild.id]);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  useEffect(() => { let active = true; setLoading(true); setError(""); apiFetch<typeof plan>(`/api/children/${selectedChild.id}/plan`).then(result => { if (active) setPlan(result); }).catch(err => { if (active) setError(err instanceof Error ? err.message : "Unable to load plan."); }).finally(() => { if (active) setLoading(false); }); return () => { active = false; }; }, [selectedChild.id]);
+  if (loading) return <p role="status">Loading practice plan…</p>;
+  if (error) return <p role="alert" className="text-[#a44f40]">{error}</p>;
   const target = plan?.targets?.[0];
   const words = target?.words ?? [];
   const reviewDate = plan?.review_date ? new Date(`${plan.review_date}T00:00:00`).toLocaleDateString() : "Set in plan";
   if (!plan) return <div className="sb-card border-dashed p-8 text-center"><ClipboardCheck className="mx-auto text-[hsl(var(--muted-foreground))]" size={24} /><h2 className="sb-display mt-4 text-2xl font-semibold">No practice plan yet.</h2><p className="mt-2 text-sm text-[hsl(var(--muted-foreground))]">Create a therapist-approved plan before practice begins.</p><Link href="/app/therapist/plans" className="sb-button sb-button-primary mt-5"><Plus size={15} /> Create plan</Link></div>;
-  return <div className="grid gap-5 md:grid-cols-2"><div><div className="sb-kicker">Current practice plan</div><h2 className="sb-display mt-1 text-2xl font-semibold">The {target?.sound ?? "speech"} sound, one brave word at a time.</h2><div className="mt-6 space-y-3">{[["Target sound", target?.sound ?? "/s/"], ["Position", target?.position ?? "Initial"], ["Word tier", plan?.tier ?? "Whole Word"], ["Cadence", plan ? `${words.length} words · ${plan.cadence_per_week}× a week` : `${words.length} words · 5× a week`], ["Review date", reviewDate]].map(([a, b]) => <div className="flex items-center justify-between border-b border-[hsl(var(--border))] py-3 text-sm" key={a}><span className="text-[hsl(var(--muted-foreground))]">{a}</span><strong>{b}</strong></div>)}</div><Link href="/app/therapist/plans" className="sb-button sb-button-outline mt-6" data-testid="link-edit-plan"><Pencil size={14} /> Edit plan</Link></div><div className="rounded-2xl bg-[#e0efeb] p-6"><div className="sb-kicker text-[#286b62]">Words in rotation</div><div className="mt-6 flex flex-wrap gap-2">{words.map(word => <span className="rounded-full bg-[#fffdf7] px-4 py-2 text-sm font-bold text-[#286b62]" key={word}>{word}</span>)}</div><div className="mt-10 border-t border-[#286b62]/15 pt-5"><p className="text-sm font-bold text-[#286b62]">Therapist note</p><p className="mt-2 text-sm leading-6 text-[#3b6861]">“{plan?.cue || "Keep the cue short and encouraging."}”</p></div></div></div>;
+  return <div className="grid gap-5 md:grid-cols-2"><div><div className="sb-kicker">Current practice plan</div><h2 className="sb-display mt-1 text-2xl font-semibold">The {target?.sound ?? "speech"} sound, one brave word at a time.</h2><div className="mt-6 space-y-3">{[["Target sound", target?.sound ?? "/s/"], ["Position", target?.position ?? "Initial"], ["Word tier", plan?.tier ?? "Whole Word"], ["Cadence", plan ? `${words.length} words · ${plan.cadence_per_week}× a week` : `${words.length} words · 5× a week`], ["Review date", reviewDate]].map(([a, b]) => <div className="flex items-center justify-between border-b border-[hsl(var(--border))] py-3 text-sm" key={a}><span className="text-[hsl(var(--muted-foreground))]">{a}</span><strong>{b}</strong></div>)}</div><Link href={`/app/therapist/plans?child=${selectedChild.id}`} className="sb-button sb-button-outline mt-6" data-testid="link-edit-plan"><Pencil size={14} /> Edit plan</Link></div><div className="rounded-2xl bg-[#e0efeb] p-6"><div className="sb-kicker text-[#286b62]">Words in rotation</div><div className="mt-6 flex flex-wrap gap-2">{words.map(word => <span className="rounded-full bg-[#fffdf7] px-4 py-2 text-sm font-bold text-[#286b62]" key={word}>{word}</span>)}</div><div className="mt-10 border-t border-[#286b62]/15 pt-5"><p className="text-sm font-bold text-[#286b62]">Therapist note</p><p className="mt-2 text-sm leading-6 text-[#3b6861]">“{plan?.cue || "Keep the cue short and encouraging."}”</p></div></div></div>;
 }
 
 function Attempts() {
-  const [location] = useLocation(); const child = getChildProfile((location.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1] || getSelectedChildFromLocation()).toLowerCase());
-  const [attempts, setAttempts] = useState<Array<{ id: string; word: string; score: number; created_at: string; duration_ms?: number | null }>>([]); const [error,setError]=useState("");
-  const load=async()=>{ if(!child)return; try{setAttempts(await apiFetch<typeof attempts>(`/api/children/${child.id}/attempts`));setError("");}catch(err){setError(err instanceof Error?err.message:"Unable to load attempts.");}};
-  useEffect(()=>{void load();const sync=()=>void load();window.addEventListener("sound-buddy-realtime",sync);return()=>window.removeEventListener("sound-buddy-realtime",sync);},[child?.id]);
-  const play=(word:string)=>{if("speechSynthesis"in window){window.speechSynthesis.cancel();window.speechSynthesis.speak(new SpeechSynthesisUtterance(word));}};
-  if(!child)return <div className="p-6 text-sm">No child selected.</div>;
-  return <div><div className="flex items-end justify-between"><div><div className="sb-kicker">Recent recordings</div><h2 className="sb-display mt-1 text-2xl font-semibold">Listen with fresh ears.</h2></div><span className="text-xs text-[hsl(var(--muted-foreground))]">Live from the care workspace</span></div>{error&&<p className="mt-3 text-xs text-[#bf5b49]">{error}</p>}<div className="mt-6 divide-y divide-[hsl(var(--border))]">{attempts.slice(-10).reverse().map((a,i)=><div className="flex items-center gap-4 py-4" key={a.id}><button onClick={()=>play(a.word)} className="grid h-10 w-10 place-items-center rounded-full bg-[#fcede7] text-[#d8634f]" aria-label={`Play ${a.word}`}><Play size={15} fill="currentColor"/></button><div className="flex-1"><div className="flex items-center gap-2"><strong className="text-sm">{a.word}</strong><span className={`h-1.5 w-1.5 rounded-full ${a.score>=75?"bg-[#4d9186]":"bg-[#ef765b]"}`}/><span className="text-xs text-[hsl(var(--muted-foreground))]">{Math.round(a.score)}%</span></div><p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{new Date(a.created_at).toLocaleString()} · {Math.round((a.duration_ms||0)/1000)} sec</p></div></div>)}{!attempts.length&&!error&&<div className="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">No attempts yet.</div>}</div></div>;
+  const [location] = useLocation();
+  const child = getChildProfile((location.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1] || getSelectedChildFromLocation()).toLowerCase());
+  return child ? <AttemptReview key={child.id} childId={child.id}/> : <div className="p-6 text-sm">No child selected.</div>;
+}
+
+function AttemptReview({ childId }: { childId: string }) {
+  type ReviewAttempt = { id: string; word: string; score: number; created_at: string; duration_ms?: number | null; audio_available: boolean; transcription?: string | null };
+  const [attempts, setAttempts] = useState<ReviewAttempt[]>([]);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [revision, setRevision] = useState(0);
+  const [playback, setPlayback] = useState<{ id: string; url: string } | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
+  const [playError, setPlayError] = useState("");
+  const consent = useRecordingConsent(childId);
+  const requestRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let generation = 0;
+    const load = async () => {
+      const latest = ++generation;
+      try {
+        const rows = await apiFetch<ReviewAttempt[]>(`/api/children/${childId}/attempts`);
+        if (active && latest === generation) { setAttempts(rows); setError(""); }
+      } catch (err) {
+        if (active && latest === generation) setError(err instanceof Error ? err.message : "Unable to load attempts.");
+      } finally {
+        if (active && latest === generation) setLoading(false);
+      }
+    };
+    void load();
+    window.addEventListener("sound-buddy-realtime", load);
+    window.addEventListener("sound-buddy-consent-change", load);
+    return () => {
+      active = false;
+      window.removeEventListener("sound-buddy-realtime", load);
+      window.removeEventListener("sound-buddy-consent-change", load);
+    };
+  }, [childId, revision]);
+
+  useEffect(() => () => { requestRef.current?.abort(); }, []);
+  useEffect(() => () => { if (playback) URL.revokeObjectURL(playback.url); }, [playback]);
+  const close = () => { requestRef.current?.abort(); requestRef.current = null; setPlayback(null); setPending(null); };
+  useEffect(() => {
+    if (consent.granted !== true) close();
+  }, [consent.granted]);
+
+  const playRecording = async (attempt: ReviewAttempt) => {
+    close();
+    setPlayError("");
+    const controller = new AbortController();
+    requestRef.current = controller;
+    setPending(attempt.id);
+    try {
+      if (!await consent.refresh()) throw new Error("Recording permission is not confirmed.");
+      if (controller.signal.aborted) return;
+      const blob = await apiFetchAudio(attempt.id, controller.signal);
+      if (!controller.signal.aborted) setPlayback({ id: attempt.id, url: URL.createObjectURL(blob) });
+    } catch (err) {
+      if (!controller.signal.aborted) setPlayError(err instanceof Error ? err.message : "Recording could not be opened.");
+    } finally {
+      if (requestRef.current === controller) { requestRef.current = null; setPending(null); }
+    }
+  };
+
+  return <div>
+    <h2 className="sb-display text-2xl font-semibold">Recent practice attempts</h2>
+    <p className="mt-2 text-sm text-[hsl(var(--muted-foreground))]">Scores reflect speech recognition, not a clinical pronunciation assessment.</p>
+    {error && <div role="alert" className="mt-3 text-sm text-[#bf5b49]">{error} <button className="sb-button sb-button-outline" onClick={() => { setLoading(true); setRevision(r => r + 1); }}>Retry</button></div>}
+    {consent.granted !== true && <p className="mt-3 text-sm text-[#795c22]">{consent.error || (consent.granted === false ? "Recording permission is disabled." : "Checking recording permission…")} <button className="underline" onClick={() => { void consent.refresh(); setRevision(r => r + 1); }}>Check again</button></p>}
+    {playError && <p role="alert" className="mt-3 text-sm text-[#bf5b49]">{playError}</p>}
+    <div className="mt-5 divide-y divide-[hsl(var(--border))]">
+      {attempts.slice(-10).reverse().map(a => <div className="py-4" key={a.id}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 flex-1"><strong className="text-sm">{a.word}</strong> <span className="text-xs text-[hsl(var(--muted-foreground))]">{Math.round(a.score)}% match</span>
+            <p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{new Date(a.created_at).toLocaleString()} {a.duration_ms ? `· ${Math.round(a.duration_ms / 1000)} sec` : ""}</p></div>
+          {typeof window !== "undefined" && "speechSynthesis" in window && <button className="sb-button sb-button-outline" onClick={() => { close(); window.speechSynthesis.cancel(); window.speechSynthesis.speak(new SpeechSynthesisUtterance(a.word)); }}><Volume2 size={14}/> Target word</button>}
+          {a.audio_available && consent.granted === true && <button className="sb-button sb-button-primary" disabled={pending === a.id} onClick={() => void playRecording(a)}><Play size={14}/>{pending === a.id ? "Loading…" : "Recording"}</button>}
+        </div>
+        {playback?.id === a.id && consent.granted === true && <div className="mt-3 flex flex-wrap items-center gap-2">
+          <audio controls src={playback.url} className="max-w-full" onError={() => { close(); setPlayError("This browser could not play the recording."); }}/>
+          <button className="sb-button sb-button-outline" onClick={close}>Close</button>
+        </div>}
+      </div>)}
+      {loading && <p role="status" className="py-8 text-center text-sm">Loading attempts…</p>}
+      {!loading && !attempts.length && !error && <p className="py-8 text-center text-sm text-[hsl(var(--muted-foreground))]">No attempts yet.</p>}
+    </div>
+  </div>;
 }
 
 function ProgressView() {
@@ -554,7 +695,7 @@ function Notes() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const childId = child?.id;
-  useEffect(() => { if (!childId) { setLoading(false); return; } apiFetch<typeof notes>(`/api/notes/${childId}`).then(setNotes).catch(() => {}).finally(() => setLoading(false)); }, [childId]);
+  useEffect(() => { if (!childId) { setLoading(false); return; } apiFetch<typeof notes>(`/api/notes/${childId}`).then(setNotes).catch(err => setError(err instanceof Error ? err.message : "Unable to load notes.")).finally(() => setLoading(false)); }, [childId]);
   const addNote = async () => {
     const note = draft.trim();
     if (!note || !childId) return;
@@ -565,18 +706,18 @@ function Notes() {
     } catch (err) { setError(err instanceof Error ? err.message : "Note could not be saved."); }
   };
   if (!child) return <div className="p-6 text-sm">No child selected.</div>;
-  return <div className="max-w-2xl"><div className="flex items-end justify-between"><div><div className="sb-kicker">Private notes</div><h2 className="sb-display mt-1 text-2xl font-semibold">Keep the context close.</h2></div><button onClick={() => document.getElementById("note-draft")?.focus()} className="sb-button sb-button-outline" data-testid="button-add-note"><Plus size={14} /> Add note</button></div><div className="mt-5 flex gap-2"><textarea id="note-draft" value={draft} onChange={e => setDraft(e.target.value)} className="sb-input min-h-20 resize-none" placeholder="Add a private care-team note..." data-testid="textarea-add-note" /><button onClick={addNote} disabled={!draft.trim()} className="sb-button sb-button-primary self-end" data-testid="button-save-note"><Save size={14} /> Save</button></div><div className="mt-6 space-y-3">{loading ? <p className="text-sm text-[hsl(var(--muted-foreground))]">Loading notes…</p> : notes.length ? notes.map(n => <div className="rounded-2xl bg-[#fbf0d2] p-5" key={n.id}><div className="flex items-center justify-between text-xs"><strong>Care team</strong><span className="text-[#8e7441]">{new Date(n.created_at).toLocaleDateString()}</span></div><p className="mt-3 text-sm leading-6">{n.note}</p></div>) : <div className="rounded-2xl border border-dashed border-[hsl(var(--border))] p-5 text-center"><FileText className="mx-auto text-[hsl(var(--muted-foreground))]" size={20} /><p className="mt-2 text-xs text-[hsl(var(--muted-foreground))]">No notes yet.</p></div>}</div></div>;
+  return <div className="max-w-2xl"><div className="flex items-end justify-between"><div><div className="sb-kicker">Private notes</div><h2 className="sb-display mt-1 text-2xl font-semibold">Keep the context close.</h2></div><button onClick={() => document.getElementById("note-draft")?.focus()} className="sb-button sb-button-outline" data-testid="button-add-note"><Plus size={14} /> Add note</button></div><div className="mt-5 flex gap-2"><textarea id="note-draft" value={draft} onChange={e => setDraft(e.target.value)} className="sb-input min-h-20 resize-none" placeholder="Add a private care-team note..." data-testid="textarea-add-note" /><button onClick={addNote} disabled={!draft.trim()} className="sb-button sb-button-primary self-end" data-testid="button-save-note"><Save size={14} /> Save</button></div><div className="mt-6 space-y-3">{error && <p role="alert" className="text-sm text-[#a44f40]">{error}</p>}{loading ? <p className="text-sm text-[hsl(var(--muted-foreground))]">Loading notes…</p> : notes.length ? notes.map(n => <div className="rounded-2xl bg-[#fbf0d2] p-5" key={n.id}><div className="flex items-center justify-between text-xs"><strong>Care team</strong><span className="text-[#8e7441]">{new Date(n.created_at).toLocaleDateString()}</span></div><p className="mt-3 text-sm leading-6">{n.note}</p></div>) : <div className="rounded-2xl border border-dashed border-[hsl(var(--border))] p-5 text-center"><FileText className="mx-auto text-[hsl(var(--muted-foreground))]" size={20} /><p className="mt-2 text-xs text-[hsl(var(--muted-foreground))]">No notes yet.</p></div>}</div></div>;
 }
+type CareTeamContact = { id: string; name: string; email: string; role: "caregiver" | "therapist" };
+type CareTeamContacts = { therapist: CareTeamContact | null; caregivers: CareTeamContact[] };
+
 function CareTeam() {
-  const [location] = useLocation();
-  const childSlug = (location.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1] || defaultChildSlug).toLowerCase();
-  const child = getChildProfile(childSlug);
-  const [caregivers, setCaregivers] = useState<Array<{ id: string; name: string; email: string }>>([]);
-  const [therapists, setTherapists] = useState<Array<{ id: string; name: string; email: string }>>([]);
-  const [assignedCaregiverIds, setAssignedCaregiverIds] = useState<string[]>(child?.caregiver_ids || []);
-  const [currentTherapistId, setCurrentTherapistId] = useState<string>(child?.therapist_id || "");
-  const [addCaregiverId, setAddCaregiverId] = useState("");
-  const [transferTherapistId, setTransferTherapistId] = useState("");
+  const [location, setLocation] = useLocation();
+  const child = getChildProfile((location.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1] || defaultChildSlug).toLowerCase());
+  const [contacts, setContacts] = useState<CareTeamContacts>({ therapist: null, caregivers: [] });
+  const [caregiverEmail, setCaregiverEmail] = useState("");
+  const [therapistEmail, setTherapistEmail] = useState("");
+  const [candidate, setCandidate] = useState<{ member: CareTeamContact; purpose: "caregiver" | "therapist" } | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -584,131 +725,140 @@ function CareTeam() {
 
   const load = async () => {
     if (!child) return;
+    setLoading(true);
     try {
-      const [caregiverList, therapistList, freshChild] = await Promise.all([
-        apiFetch<Array<{ id: string; name: string; email: string }>>("/api/caregivers"),
-        apiFetch<Array<{ id: string; name: string; email: string }>>("/api/therapists"),
-        apiFetch<{ caregiver_ids: string[]; therapist_id: string }>(`/api/children/${child.id}`),
-      ]);
-      setCaregivers(caregiverList);
-      setTherapists(therapistList);
-      setAssignedCaregiverIds(freshChild.caregiver_ids);
-      setCurrentTherapistId(freshChild.therapist_id);
+      setContacts(await apiFetch<CareTeamContacts>(`/api/children/${child.id}/care-team`));
       setError("");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to load the care team.");
-    } finally {
-      setLoading(false);
-    }
+    } catch (err) { setError(err instanceof Error ? err.message : "Unable to load the care team."); }
+    finally { setLoading(false); }
   };
   useEffect(() => { void load(); }, [child?.id]);
 
   if (!child) return <div className="p-6 text-sm">No child selected.</div>;
 
-  const assignedCaregivers = caregivers.filter(item => assignedCaregiverIds.includes(item.id));
-  const unassignedCaregivers = caregivers.filter(item => !assignedCaregiverIds.includes(item.id));
-  const currentTherapist = therapists.find(item => item.id === currentTherapistId);
-  const otherTherapists = therapists.filter(item => item.id !== currentTherapistId);
-
-  const addCaregiver = async () => {
-    if (!addCaregiverId) return;
-    setBusy(true); setError(""); setNotice("");
+  const search = async (purpose: "caregiver" | "therapist") => {
+    const email = (purpose === "caregiver" ? caregiverEmail : therapistEmail).trim();
+    setCandidate(null); setError(""); setNotice("");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setError("Enter the exact registered email address."); return; }
+    setBusy(true);
     try {
-      await apiFetch(`/api/children/${child.id}/caregivers/${addCaregiverId}`, { method: "POST" });
-      setAddCaregiverId("");
-      setNotice("Caregiver added to the care circle.");
-      await load();
-      window.dispatchEvent(new Event("sound-buddy-data-change"));
-    } catch (err) { setError(err instanceof Error ? err.message : "Caregiver could not be added."); }
+      const member = await apiFetch<CareTeamContact>("/api/care-team/lookup", { method: "POST", body: JSON.stringify({ child_id: child.id, email, purpose }) });
+      setCandidate({ member, purpose });
+    } catch (err) { setError(err instanceof Error ? err.message : "Unable to find this account."); }
     finally { setBusy(false); }
   };
 
-  const removeCaregiver = async (caregiverId: string) => {
+  const confirm = async () => {
+    if (!candidate || busy) return;
     setBusy(true); setError(""); setNotice("");
+    const { member, purpose } = candidate;
     try {
-      await apiFetch(`/api/children/${child.id}/caregivers/${caregiverId}`, { method: "DELETE" });
-      setNotice("Caregiver removed from the care circle.");
-      await load();
-      window.dispatchEvent(new Event("sound-buddy-data-change"));
+      if (purpose === "caregiver") {
+        await apiFetch(`/api/children/${child.id}/caregivers/${member.id}`, { method: "POST" });
+        setCaregiverEmail(""); setCandidate(null);
+        await load(); setNotice("Caregiver added to the care circle.");
+      } else {
+        await apiFetch(`/api/children/${child.id}/transfer-therapist`, { method: "POST", body: JSON.stringify({ therapist_id: member.id }) });
+        setLiveChildren(getLiveChildren().filter(item => item.id !== child.id));
+        setLocation("/app/therapist/children");
+      }
+    } catch (err) { setError(err instanceof Error ? err.message : "Unable to update the care team."); }
+    finally { setBusy(false); }
+  };
+
+  const removeCaregiver = async (member: CareTeamContact) => {
+    if (busy || !window.confirm(`Remove ${member.name}'s access to this child?`)) return;
+    setBusy(true); setError(""); setNotice(""); setCandidate(null);
+    try {
+      await apiFetch(`/api/children/${child.id}/caregivers/${member.id}`, { method: "DELETE" });
+      await load(); setNotice("Caregiver removed from the care circle.");
     } catch (err) { setError(err instanceof Error ? err.message : "Caregiver could not be removed."); }
     finally { setBusy(false); }
   };
-
-  const transferTherapist = async () => {
-    if (!transferTherapistId) return;
-    const target = therapists.find(item => item.id === transferTherapistId);
-    if (!target) return;
-    setBusy(true); setError(""); setNotice("");
-    try {
-      await apiFetch(`/api/children/${child.id}/transfer-therapist`, { method: "POST", body: JSON.stringify({ therapist_id: transferTherapistId }) });
-      setNotice(`${child.name.split(" ")[0]} was transferred to ${target.name}.`);
-      setTransferTherapistId("");
-      await load();
-      window.dispatchEvent(new Event("sound-buddy-data-change"));
-    } catch (err) { setError(err instanceof Error ? err.message : "Child could not be transferred."); }
-    finally { setBusy(false); }
+  const searchField = (purpose: "caregiver" | "therapist") => {
+    const isCaregiver = purpose === "caregiver";
+    const value = isCaregiver ? caregiverEmail : therapistEmail;
+    const setValue = isCaregiver ? setCaregiverEmail : setTherapistEmail;
+    return <div className="mt-4 space-y-3">
+      <label className="block"><span className="sb-kicker mb-2 block">{isCaregiver ? "Caregiver's registered email" : "New therapist's registered email"}</span>
+        <div className="flex flex-col gap-2 sm:flex-row"><input type="email" className="sb-input flex-1" value={value} disabled={busy} onChange={e=>{setValue(e.target.value); setCandidate(null);}} onKeyDown={e=>{if(e.key==="Enter") void search(purpose);}} placeholder="name@example.com" />
+        <button disabled={busy || !value.trim()} onClick={()=>void search(purpose)} className="sb-button sb-button-outline">Find account</button></div>
+      </label>
+      {candidate?.purpose === purpose && <div className="rounded-xl border border-[#4d9186] bg-[#e0efeb] p-4">
+        <p className="font-bold">{candidate.member.name}</p><p className="text-xs break-all">{candidate.member.email} · {candidate.member.role}</p>
+        {purpose === "therapist" && <p className="mt-2 text-xs font-semibold">Confirm only if this person is authorized to take over care. You will lose access.</p>}
+        <button disabled={busy} onClick={()=>void confirm()} className="sb-button sb-button-primary mt-3">{purpose === "caregiver" ? "Confirm caregiver link" : "Confirm transfer"}</button>
+        <button onClick={()=>setCandidate(null)} disabled={busy} className="sb-button sb-button-outline ml-2 mt-3">Cancel</button>
+      </div>}
+    </div>;
   };
 
   return <div className="grid max-w-3xl gap-8">
-    <div>
-      <div className="sb-kicker">Care circle</div>
-      <h2 className="sb-display mt-1 text-2xl font-semibold">Who's caring for {child.name.split(" ")[0]}.</h2>
-      <p className="mt-3 max-w-lg text-sm leading-6 text-[hsl(var(--muted-foreground))]">Manage which caregivers can see live progress, and which therapist owns this child's plan.</p>
-    </div>
-    {error && <div role="alert" className="rounded-xl bg-[#fcede7] p-3 text-sm font-semibold text-[#a44f40]">{error}</div>}
-    {notice && <div className="rounded-xl bg-[#e0efeb] p-3 text-sm font-semibold text-[#286b62]">{notice}</div>}
-    <section>
-      <div className="sb-kicker text-[#d8634f]">Caregivers</div>
-      <div className="mt-4 space-y-3">
-        {loading ? <p className="text-sm text-[hsl(var(--muted-foreground))]">Loading caregivers…</p> : assignedCaregivers.length ? assignedCaregivers.map(item => <div key={item.id} className="flex items-center gap-3 rounded-2xl bg-[#fcede7] p-4"><Avatar initials={item.name.split(" ").map(p => p[0]).join("").slice(0, 2).toUpperCase()} color="#dc937e" size="sm" /><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{item.name}</p><p className="truncate text-xs text-[hsl(var(--muted-foreground))]">{item.email}</p></div><button onClick={() => void removeCaregiver(item.id)} disabled={busy} className="text-xs font-bold text-[#bf5b49] disabled:opacity-40" data-testid={`button-remove-caregiver-${item.id}`}>Remove</button></div>) : <div className="rounded-2xl border border-dashed border-[hsl(var(--border))] p-5 text-center"><UserRound className="mx-auto text-[hsl(var(--muted-foreground))]" size={20} /><p className="mt-2 text-xs text-[hsl(var(--muted-foreground))]">No caregivers linked yet.</p></div>}
-      </div>
-      {!loading && <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-        <select className="sb-input flex-1" value={addCaregiverId} onChange={e => setAddCaregiverId(e.target.value)} data-testid="select-add-caregiver">
-          <option value="">{unassignedCaregivers.length ? "Choose a caregiver to add..." : "No more caregivers in this organization"}</option>
-          {unassignedCaregivers.map(item => <option key={item.id} value={item.id}>{item.name} · {item.email}</option>)}
-        </select>
-        <button onClick={() => void addCaregiver()} disabled={!addCaregiverId || busy} className="sb-button sb-button-outline" data-testid="button-add-caregiver"><Plus size={14} /> Add caregiver</button>
-      </div>}
+    <div><h2 className="sb-display text-2xl font-semibold">{child.name.split(" ")[0]}’s care team</h2>
+      <p className="mt-2 text-sm text-[hsl(var(--muted-foreground))]">For privacy, find another caregiver or therapist using their exact registered email.</p></div>
+    {error && <div role="alert" className="rounded-xl bg-[#fcede7] p-3 text-sm font-semibold text-[#a44f40]">{error} <button className="underline" onClick={()=>void load()}>Refresh team</button></div>}
+    {notice && <div role="status" className="rounded-xl bg-[#e0efeb] p-3 text-sm font-semibold text-[#286b62]">{notice}</div>}
+    <section><h3 className="sb-display text-xl font-semibold">Caregivers</h3>
+      <div className="mt-4 space-y-3">{loading ? <p role="status">Loading caregivers…</p> : contacts.caregivers.length ? contacts.caregivers.map(member =>
+        <div key={member.id} className="flex items-center gap-3 rounded-2xl bg-[#fcede7] p-4"><Avatar initials={member.name.slice(0,2).toUpperCase()} color="#dc937e" size="sm"/><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{member.name}</p><p className="truncate text-xs">{member.email}{member.role==="therapist" ? " · Therapist account" : ""}</p></div><button disabled={busy} onClick={()=>void removeCaregiver(member)} className="text-xs font-bold text-[#bf5b49]">Remove</button></div>)
+        : !error && <p className="text-sm text-[hsl(var(--muted-foreground))]">No caregivers linked yet. Find an existing caregiver or therapist account below.</p>}</div>
+      {!loading && searchField("caregiver")}
     </section>
-    <section>
-      <div className="sb-kicker text-[#286b62]">Therapist</div>
-      <div className="mt-4 flex items-center gap-3 rounded-2xl bg-[#e0efeb] p-4">
-        <Avatar initials={(currentTherapist?.name || "?").split(" ").map(p => p[0]).join("").slice(0, 2).toUpperCase()} color="#4d9186" size="sm" />
-        <div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{currentTherapist?.name || "Loading…"}</p><p className="truncate text-xs text-[hsl(var(--muted-foreground))]">{currentTherapist?.email}</p></div>
-        <span className="rounded-full bg-[#fff8ec] px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[#286b62]">Currently assigned</span>
-      </div>
-      {!loading && <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-        <select className="sb-input flex-1" value={transferTherapistId} onChange={e => setTransferTherapistId(e.target.value)} data-testid="select-transfer-therapist">
-          <option value="">{otherTherapists.length ? "Transfer to another therapist..." : "No other therapists in this organization"}</option>
-          {otherTherapists.map(item => <option key={item.id} value={item.id}>{item.name} · {item.email}</option>)}
-        </select>
-        <button onClick={() => void transferTherapist()} disabled={!transferTherapistId || busy} className="sb-button sb-button-primary" data-testid="button-transfer-therapist">Transfer child</button>
-      </div>}
-      <p className="mt-3 text-xs leading-5 text-[hsl(var(--muted-foreground))]">Transferring moves ownership of {child.name.split(" ")[0]}'s plan, notes, and messages to the new therapist. The previous therapist loses access.</p>
+    <section><h3 className="sb-display text-xl font-semibold">Treating therapist</h3>
+      <div className="mt-4 rounded-2xl bg-[#e0efeb] p-4"><p className="text-sm font-bold">{contacts.therapist?.name || (loading ? "Loading…" : "Unable to identify treating therapist")}</p><p className="text-xs">{contacts.therapist?.email}</p></div>
+      {!loading && searchField("therapist")}
+      <p className="mt-3 text-xs text-[hsl(var(--muted-foreground))]">Transferring assigns the child to another therapist and removes your treating-therapist access. Confirm the account with your care team first.</p>
     </section>
   </div>;
 }
 function Messages() {
   const [location] = useLocation();
-  const childSlug = (location.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1] || defaultChildSlug).toLowerCase();
-  const child = getChildProfile(childSlug);
-  const caregiverId = child?.caregiver_ids?.[0];
-  const [messages, setMessages] = useState<Array<{ id: string; body: string; sender_user_id: string; created_at: string }>>([]);
+  const child = getChildProfile((location.match(/\/app\/therapist\/children\/([^/?]+)/)?.[1] || defaultChildSlug).toLowerCase());
+  const [contacts, setContacts] = useState<CareTeamContact[]>([]);
+  const [recipient, setRecipient] = useState("");
+  const [messages, setMessages] = useState<Array<{ id: string; body: string; sender_user_id: string; recipient_user_id: string; created_at: string }>>([]);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
-  useEffect(() => { if (!child) return; const load = () => void apiFetch<typeof messages>(`/api/messages/${child.id}`).then(setMessages).catch(() => setMessages([])); load(); window.addEventListener("sound-buddy-realtime", load); return () => window.removeEventListener("sound-buddy-realtime", load); }, [child?.id]);
+  const [loading, setLoading] = useState(true);
+  const [sending, setSending] = useState(false);
+  useEffect(() => {
+    if (!child) return;
+    let active = true;
+    const load = async () => {
+      try {
+        const [team, rows] = await Promise.all([apiFetch<CareTeamContacts>(`/api/children/${child.id}/care-team`), apiFetch<typeof messages>(`/api/messages/${child.id}`)]);
+        if (!active) return;
+        setContacts(team.caregivers); setMessages(rows); setError("");
+        setRecipient(id=>team.caregivers.some(member=>member.id===id) ? id : team.caregivers[0]?.id || "");
+      } catch (err) { if (active) setError(err instanceof Error ? err.message : "Unable to load messages."); }
+      finally { if (active) setLoading(false); }
+    };
+    void load(); window.addEventListener("sound-buddy-realtime",load);
+    return () => { active=false; window.removeEventListener("sound-buddy-realtime",load); };
+  }, [child?.id]);
   const send = async () => {
     const body = draft.trim();
-    if (!body || !caregiverId || !child) return;
+    if (!body || !recipient || !child || sending) return;
+    setSending(true); setError("");
     try {
-      const message = await apiFetch<typeof messages[number]>("/api/messages", { method: "POST", body: JSON.stringify({ child_id: child.id, recipient_user_id: caregiverId, body }) });
-      setMessages(current => [...current, message]); setDraft("");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Message could not be sent.");
-    }
+      const message = await apiFetch<typeof messages[number]>("/api/messages", { method: "POST", body: JSON.stringify({ child_id: child.id, recipient_user_id: recipient, body }) });
+      setMessages(current=>current.some(item=>item.id===message.id)?current:[...current,message]); setDraft("");
+    } catch (err) { setError(err instanceof Error ? err.message : "Message could not be sent."); }
+    finally { setSending(false); }
   };
-  if (!child) return <div className="p-6 text-sm">No child selected.</div>;
-  return <div className="grid gap-8 lg:grid-cols-[.8fr_1.2fr]"><div><div className="sb-kicker">Care circle</div><h2 className="sb-display mt-1 text-2xl font-semibold">A little context goes a long way.</h2><p className="mt-3 text-sm leading-6 text-[hsl(var(--muted-foreground))]">Share a quick note with the child’s caregivers so home practice stays encouraging.</p></div><div className="rounded-2xl border border-[hsl(var(--border))] p-5"><div className="max-h-64 space-y-3 overflow-y-auto">{messages.map(message => <div key={message.id} className={`rounded-xl p-4 text-sm leading-6 ${message.sender_user_id === caregiverId ? "bg-[#f5f1e9]" : "bg-[#e0efeb]"}`}>{message.body}<p className="mt-2 text-[10px] text-[hsl(var(--muted-foreground))]">{new Date(message.created_at).toLocaleString()}</p></div>)}</div><div className="mt-4 flex gap-2"><input className="sb-input" value={draft} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === "Enter") send(); }} placeholder="Write a thoughtful reply..." data-testid="input-message-reply" /><button onClick={send} disabled={!draft.trim()} className="grid h-11 w-11 flex-none place-items-center rounded-xl bg-[#245c55] text-[#fff8ec] disabled:opacity-40" aria-label="Send message" data-testid="button-send-message"><Send size={16} /></button></div></div></div>;
+  if (!child) return <p>No child selected.</p>;
+  const thread = messages.filter(message=>message.sender_user_id===recipient || message.recipient_user_id===recipient);
+  return <div className="grid gap-6 lg:grid-cols-[.8fr_1.2fr]">
+    <div><h2 className="sb-display text-2xl font-semibold">Care-team messages</h2><p className="mt-3 text-sm">Choose a linked caregiver to view or send a private message.</p></div>
+    <div className="rounded-2xl border border-[hsl(var(--border))] p-5">
+      {error && <p role="alert" className="mb-3 text-sm text-[#a44f40]">{error}</p>}
+      {loading ? <p role="status">Loading messages…</p> : !contacts.length ? <p className="text-sm">No caregivers are linked. Add an authorized caregiver in the Care team tab first.</p> : <>
+        <label className="block"><span className="sb-kicker mb-2 block">Recipient</span><select className="sb-input" value={recipient} disabled={sending} onChange={e=>{setRecipient(e.target.value);setDraft("");}}>{contacts.map(member=><option key={member.id} value={member.id}>{member.name} · {member.email}</option>)}</select></label>
+        <div className="mt-4 max-h-64 space-y-3 overflow-y-auto">{thread.length ? thread.map(message=><div key={message.id} className={`rounded-xl p-4 text-sm leading-6 ${message.sender_user_id===recipient ? "bg-[#f5f1e9]" : "bg-[#e0efeb]"}`}>{message.body}<p className="mt-2 text-[10px]">{new Date(message.created_at).toLocaleString()}</p></div>) : <p className="text-sm text-[hsl(var(--muted-foreground))]">No messages yet.</p>}</div>
+        <div className="mt-4 flex gap-2"><input className="sb-input" value={draft} disabled={sending} onChange={e=>setDraft(e.target.value)} onKeyDown={e=>{if(e.key==="Enter")void send();}} placeholder="Write a message…" data-testid="input-message-reply"/><button onClick={()=>void send()} disabled={sending || !draft.trim() || !recipient} className="grid h-11 w-11 flex-none place-items-center rounded-xl bg-[#245c55] text-[#fff8ec] disabled:opacity-40" aria-label="Send message" data-testid="button-send-message"><Send size={16}/></button></div>
+      </>}
+    </div>
+  </div>;
 }
 function CurriculumPage() {
   const selectedChild=getSelectedChildProfile(); const [items,setItems]=useState<CurriculumItem[]>([]); const [selected,setSelected]=useState<string[]>([]); const [search,setSearch]=useState(""); const [sound,setSound]=useState("All sounds"); const [position,setPosition]=useState("All positions"); const [error,setError]=useState("");
@@ -719,10 +869,14 @@ function CurriculumPage() {
 }
 
 function PlansPage() {
-  const [location] = useLocation();
-  const requestedSlug = location.match(/[?&]child=([^&]+)/)?.[1]?.toLowerCase();
-  const [requestedChild, setRequestedChild] = useState<LiveChildShape | null>(null);
-  const selectedChild = requestedChild || (requestedSlug ? getLiveChildren().find(child => child.slug === requestedSlug) : getSelectedChildProfile());
+  const [, setLocation] = useLocation();
+  const requestedSlug = new URLSearchParams(useSearch()).get("child");
+  const selectedChild = requestedSlug ? findLiveChild(requestedSlug) : getSelectedChildProfile();
+  if (!selectedChild) return <AppShell><main className="sb-content"><div className="sb-card p-8"><p>{requestedSlug ? "Child not found or no longer assigned." : "Choose or add a child before creating a plan."}</p><Link href="/app/therapist/children" className="sb-button sb-button-primary mt-4">My children</Link></div></main></AppShell>;
+  return <PlansPageContent key={selectedChild.id} selectedChild={selectedChild} onChildChange={id => { setSelectedLiveChild(id); setLocation(`/app/therapist/plans?child=${id}`); }}/>;
+}
+
+function PlansPageContent({ selectedChild, onChildChange }: { selectedChild: LiveChildShape; onChildChange: (id: string) => void }) {
   type TargetGroup = { id: string; sound: string; position: string; words: string[] };
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
@@ -736,15 +890,6 @@ function PlansPage() {
   const [cue, setCue] = useState("");
   const [library, setLibrary] = useState<CurriculumItem[]>([]);
   const [libraryWord, setLibraryWord] = useState("");
-
-  useEffect(() => {
-    if (!requestedSlug) return;
-    const inStore = getLiveChildren().find(child => child.slug === requestedSlug);
-    if (inStore) { setRequestedChild(inStore); return; }
-    void apiFetch<LiveChildShape[]>("/api/therapists/me/caseload")
-      .then(rows => setRequestedChild(rows.map(normalizeLiveChild).find(child => child.slug === requestedSlug) || null))
-      .catch(() => setRequestedChild(null));
-  }, [requestedSlug]);
 
   useEffect(() => {
     void apiFetch<Array<{ word: string; target_sound: string; word_position: string; age_band: string; difficulty: string }>>("/api/curriculum")
@@ -815,6 +960,7 @@ function PlansPage() {
   return <AppShell>
     <main className="sb-content">
       <TopBar eyebrow={`Practice plans · ${selectedChild.name}`} title="Shape the next small step." action={<button onClick={() => void savePlan()} className="sb-button sb-button-primary" data-testid="button-save-plan"><Save size={15} /> Save plan</button>} />
+      <label className="mb-5 block max-w-sm"><span className="sb-kicker mb-2 block">Child</span><select className="sb-input" value={selectedChild.id} onChange={e => onChildChange(e.target.value)}>{getLiveChildren().map(child => <option key={child.id} value={child.id}>{child.name}</option>)}</select></label>
       {saved && <div className="mb-5 rounded-xl bg-[#e0efeb] px-4 py-3 text-sm font-bold text-[#286b62]"><Check size={17} className="mr-2 inline" /> Live plan saved for {selectedChild.name}.</div>}
       {error && <div role="alert" className="mb-5 rounded-xl bg-[#fcede7] px-4 py-3 text-sm font-semibold text-[#a44f40]">{error}</div>}
       <div className="grid gap-6 xl:grid-cols-[1.25fr_.75fr]">
@@ -840,7 +986,7 @@ function ReviewPage() {
   const [items,setItems]=useState<Array<{child:LiveChildShape;priority:string;reviewDate?:string|null}>>([]); const [error,setError]=useState("");
   const load=async()=>{try{setItems(await apiFetch<typeof items>("/api/review-queue"));setError("");}catch(err){setError(err instanceof Error?err.message:"Unable to load the review queue.");}};
   useEffect(()=>{void load();const sync=()=>void load();window.addEventListener("sound-buddy-realtime",sync);return()=>window.removeEventListener("sound-buddy-realtime",sync);},[]);
-  return <AppShell><main className="sb-content"><TopBar eyebrow={`Review queue · ${items.length} live items`} title="Your ear makes the difference." action={<button onClick={()=>void load()} className="sb-button sb-button-outline">Refresh <ArrowRight size={14}/></button>}/>{error&&<div role="alert" className="mb-4 rounded-xl bg-[#fcede7] p-3 text-sm font-semibold text-[#a44f40]">{error}</div>}{items.length?<div className="space-y-3">{items.map((item,i)=><Link key={item.child.id} href={`/app/therapist/children/${item.child.slug}`} className="sb-card sb-card-lift flex items-center gap-4 p-5"><Avatar initials={item.child.initials} color={item.child.color}/><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><strong>{item.child.name}</strong><span className="rounded-full bg-[#fcede7] px-2 py-1 text-[10px] font-bold text-[#bf5b49]">{item.priority}</span></div><p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">Mastery {Math.round(item.child.mastery)}% · adherence {Math.round(item.child.adherence)}%{item.reviewDate?` · review ${new Date(item.reviewDate).toLocaleDateString()}`:""}</p></div><span className="text-xs font-bold text-[#bf5b49]">Priority {i+1}</span><ChevronRight size={16}/></Link>)}</div>:<div className="sb-card p-10 text-center"><Check className="mx-auto text-[#286b62]" size={26}/><h3 className="sb-display mt-4 text-2xl">Your queue is clear.</h3><p className="mt-2 text-sm text-[hsl(var(--muted-foreground))]">No live review items currently need attention.</p></div>}</main></AppShell>;
+  return <AppShell><main className="sb-content"><TopBar eyebrow={`Review queue · ${items.length} live items`} title="Your ear makes the difference." action={<button onClick={()=>void load()} className="sb-button sb-button-outline">Refresh <ArrowRight size={14}/></button>}/>{error&&<div role="alert" className="mb-4 rounded-xl bg-[#fcede7] p-3 text-sm font-semibold text-[#a44f40]">{error}</div>}{items.length?<div className="space-y-3">{items.map((item,i)=><Link key={item.child.id} href={`/app/therapist/children/${item.child.id}`} className="sb-card sb-card-lift flex items-center gap-4 p-5"><Avatar initials={item.child.initials} color={item.child.color}/><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><strong>{item.child.name}</strong><span className="rounded-full bg-[#fcede7] px-2 py-1 text-[10px] font-bold text-[#bf5b49]">{item.priority}</span></div><p className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">Mastery {Math.round(item.child.mastery)}% · adherence {Math.round(item.child.adherence)}%{item.reviewDate?` · review ${new Date(item.reviewDate).toLocaleDateString()}`:""}</p></div><span className="text-xs font-bold text-[#bf5b49]">Priority {i+1}</span><ChevronRight size={16}/></Link>)}</div>:<div className="sb-card p-10 text-center"><Check className="mx-auto text-[#286b62]" size={26}/><h3 className="sb-display mt-4 text-2xl">Your queue is clear.</h3><p className="mt-2 text-sm text-[hsl(var(--muted-foreground))]">No live review items currently need attention.</p></div>}</main></AppShell>;
 }
 
 function ChildPractice() {
@@ -878,6 +1024,9 @@ function ChildPracticeContent() {
   const [guidance, setGuidance] = useState<TonguePlacementGuidance | null>(null);
   const [guidanceView, setGuidanceView] = useState<"front" | "side">("front");
   const [completionConfirmed, setCompletionConfirmed] = useState(false);
+  const [completionPending, setCompletionPending] = useState(false);
+  const [completionRetry, setCompletionRetry] = useState(0);
+  const [practiceRevision, setPracticeRevision] = useState(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const stopTimerRef = useRef<number | null>(null);
@@ -914,26 +1063,34 @@ function ChildPracticeContent() {
     setResults({});
     setCompletionConfirmed(false);
 
-    Promise.all([
-      apiFetch<{ targets?: Array<{ sound?: string; words?: string[]; position?: string }> } | null>(`/api/children/${child.id}/plan`),
-      apiFetch<{ id: string }>(`/api/sessions?child_id=${child.id}`, { method: "POST" }),
-    ])
-      .then(([plan, session]) => {
-        if (!plan) {
-          setPracticeItems([]);
-          setSessionId(session.id);
-          setError("Your therapist hasn't set up a practice plan yet. Check back soon!");
-          return;
-        }
-        const items = (plan.targets || []).flatMap(target => (target.words || []).map(word => ({ word, targetSound: target.sound || "/s/", position: target.position || "Initial" })));
+    setPracticeItems([]);
+    setSessionId(null);
+    setCompletionPending(false);
+    setHeard(false);
+    setFeedback("");
+    setAudioUrl(null);
+    let active = true;
+    const prepare = async () => {
+      try {
+        const plan = await apiFetch<{ targets?: Array<{ sound?: string; words?: string[]; position?: string }> } | null>(`/api/children/${child.id}/plan`);
+        const items = (plan?.targets || []).flatMap(target => (target.words || []).map(word => ({ word, targetSound: target.sound || "/s/", position: target.position || "Initial" })));
+        if (!items.length) throw new Error("Your therapist hasn't set up a practice plan yet. Check back soon!");
+        if (!active) return;
+        const session = await apiFetch<{ id: string }>(`/api/sessions?child_id=${child.id}`, { method: "POST" });
+        if (!active) return;
         setPracticeItems(items);
-        setTargetSound(items[0]?.targetSound || "/s/");
-        setWordPosition(items[0]?.position || "Initial");
+        setTargetSound(items[0].targetSound);
+        setWordPosition(items[0].position);
         setSessionId(session.id);
-      })
-      .catch(err => setError(err instanceof Error ? err.message : "Unable to start practice."))
-      .finally(() => setBusy(false));
-  }, [child?.id]);
+      } catch (err) {
+        if (active) setError(err instanceof Error ? err.message : "Unable to start practice.");
+      } finally {
+        if (active) setBusy(false);
+      }
+    };
+    void prepare();
+    return () => { active = false; };
+  }, [child?.id, practiceRevision]);
 
   useEffect(() => {
     const item = practiceItems[index];
@@ -987,9 +1144,12 @@ function ChildPracticeContent() {
   }, [audioUrl]);
 
   useEffect(() => {
-    if (consent.granted !== true && recorderRef.current?.state === "recording") {
-      recorderRef.current.stop();
-      setError("Recording stopped because permission is no longer confirmed.");
+    if (consent.granted !== true) {
+      setAudioUrl(null);
+      if (recorderRef.current?.state === "recording") {
+        recorderRef.current.stop();
+        setError("Recording stopped because permission is no longer confirmed.");
+      }
     }
   }, [consent.granted]);
 
@@ -1004,7 +1164,11 @@ function ChildPracticeContent() {
   const finishRecording = async (blob: Blob, durationMs: number) => {
     if (!mountedRef.current) return;
     setRecording(false);
-    if (!child || !sessionId || !word || blob.size === 0 || consentRef.current !== true) return;
+    if (!child || !sessionId || !word || consentRef.current !== true) return;
+    if (!blob.size || blob.size > 5 * 1024 * 1024) {
+      setError(blob.size ? "Recording exceeds 5 MB. Try a shorter recording." : "No audio was captured. Try recording again.");
+      return;
+    }
     setScoring(true);
     setError("");
 
@@ -1030,6 +1194,7 @@ function ChildPracticeContent() {
         clinicalStatus?: string;
       }>("/api/attempts/score-preview", form);
 
+      if (!mountedRef.current || consentRef.current !== true) return;
       const result = await apiFetch<{
         mastery: number;
         adherence: number;
@@ -1048,6 +1213,7 @@ function ChildPracticeContent() {
         }),
       });
 
+      if (!mountedRef.current) return;
       setResults(current => ({
         ...current,
         [index]: Math.round(score.overallScore),
@@ -1055,7 +1221,7 @@ function ChildPracticeContent() {
       setFeedback(getCoachingTip(score.overallScore, word));
       window.dispatchEvent(new CustomEvent("sound-buddy-data-change", { detail: result }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "We couldn't score that recording. Please try again.");
+      if (mountedRef.current) setError(err instanceof Error ? err.message : "We couldn't score that recording. Please try again.");
     } finally {
       if (mountedRef.current) setScoring(false);
     }
@@ -1085,7 +1251,9 @@ function ChildPracticeContent() {
         stream.getTracks().forEach(track => track.stop());
         return;
       }
-      const recorder = new MediaRecorder(stream);
+      const formats = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus"];
+      const mimeType = formats.find(format => MediaRecorder.isTypeSupported?.(format));
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       streamRef.current = stream;
       chunksRef.current = [];
       recorderRef.current = recorder;
@@ -1100,9 +1268,20 @@ function ChildPracticeContent() {
         recorderRef.current = null;
         if (!mountedRef.current) return;
         setRecording(false);
+        const chunks = chunksRef.current;
+        chunksRef.current = [];
         if (consentRef.current === true) {
-          void finishRecording(new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" }), performance.now() - startedAt);
+          const type = recorder.mimeType || chunks[0]?.type;
+          if (!type) { setError("The browser did not report a supported recording format. Try a different browser."); return; }
+          void finishRecording(new Blob(chunks, { type }), performance.now() - startedAt);
         }
+      };
+      recorder.onerror = () => {
+        recorder.onstop = null;
+        if (stopTimerRef.current !== null) window.clearTimeout(stopTimerRef.current);
+        stream?.getTracks().forEach(track => track.stop());
+        streamRef.current = null; recorderRef.current = null; chunksRef.current = [];
+        if (mountedRef.current) { setRecording(false); setError("Microphone recording failed. Please try again."); }
       };
       recorder.start();
       stopTimerRef.current = window.setTimeout(() => {
@@ -1135,16 +1314,7 @@ function ChildPracticeContent() {
     }
   };
 
-  const reset = async () => {
-    if (!child) return;
-    setBusy(true); setError("");
-    try {
-      const session = await apiFetch<{ id: string }>(`/api/sessions?child_id=${child.id}`, { method: "POST" });
-      setSessionId(session.id); setIndex(0); setResults({}); setCompletionConfirmed(false); setHeard(false); setFeedback("");
-      setAudioUrl(current => { if (current) URL.revokeObjectURL(current); return null; });
-    } catch (err) { setError(err instanceof Error ? err.message : "Could not start a new session."); }
-    finally { setBusy(false); }
-  };
+  const reset = () => { setBusy(true); setPracticeRevision(r => r + 1); };
 
   const completedScores = Object.values(results).filter(score => Number.isFinite(score));
   const totalAttempts = completedScores.length;
@@ -1157,12 +1327,14 @@ function ChildPracticeContent() {
   const allWordsScored = practiceItems.length > 0 && Object.keys(results).length === practiceItems.length;
 
   useEffect(() => {
-    if (allWordsScored && sessionId && !completionConfirmed) {
-      apiFetch(`/api/sessions/${sessionId}/complete`, { method: "POST" })
-        .then(() => { setCompletionConfirmed(true); setError(""); })
-        .catch(err => setError(err instanceof Error ? err.message : "Session could not be completed. Score every assigned word before finishing."));
-    }
-  }, [allWordsScored, sessionId, completionConfirmed]);
+    if (!allWordsScored || !sessionId || completionConfirmed) return;
+    let active = true;
+    setCompletionPending(true);
+    apiFetch(`/api/sessions/${sessionId}/complete`, { method: "POST" })
+      .then(() => { if (active) { setCompletionConfirmed(true); setCompletionPending(false); setError(""); } })
+      .catch(err => { if (active) { setCompletionPending(false); setError(err instanceof Error ? err.message : "Session could not be completed."); } });
+    return () => { active = false; };
+  }, [allWordsScored, sessionId, completionConfirmed, completionRetry]);
 
   const finished = allWordsScored && completionConfirmed;
 
@@ -1193,7 +1365,7 @@ function ChildPracticeContent() {
         <div className="sb-card max-w-md p-8 text-center">
           <h1 className="sb-display text-3xl font-semibold">Practice isn't ready yet.</h1>
           <p className="mt-3 text-sm leading-6 text-[#617873]">{error}</p>
-          <button onClick={() => window.location.reload()} className="sb-button sb-button-primary mt-6">
+          <button onClick={reset} className="sb-button sb-button-primary mt-6">
             Try again
           </button>
         </div>
@@ -1261,6 +1433,12 @@ function ChildPracticeContent() {
                 ? `You completed ${totalAttempts} attempts. Consistency ${consistency}% · average ${averageScore}%`
                 : `Practise ${targetSound} in the ${wordPosition.toLowerCase()} position with one word at a time.`}
             </p>
+            {allWordsScored && !completionConfirmed && <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+              {completionPending ? <p role="status" className="text-sm">Saving your session…</p> : <>
+                <button className="sb-button sb-button-primary" onClick={() => setCompletionRetry(r => r + 1)}>Retry completion</button>
+                <button className="sb-button sb-button-outline" onClick={reset}>Start new session</button>
+              </>}
+            </div>}
             {error && (
               <div
                 role="alert"
@@ -1414,14 +1592,12 @@ function ChildPracticeContent() {
                   <div className="sb-kicker text-[#d8634f]">How to say it</div>
                   <p className="mt-3 text-sm leading-6 text-[#617873]">
                     {guidance?.tongue_position ||
-                      (practiceMode === "slow"
-                        ? "Place the tip near the top teeth, let a gentle hiss out, and say the word slowly."
-                        : "Keep the same mouth shape, but move a little more quickly and stay relaxed.")}
+                      "Follow the sound-specific cue given by your therapist."}
                   </p>
                   <p className="mt-3 text-xs font-semibold text-[#617873]">
                     {guidance
                       ? `Airflow: ${guidance.airflow} · Voice: ${guidance.voice}`
-                      : "Lips stay soft and the sound stays clear."}
+                      : "Ask your therapist for sound-specific placement guidance."}
                   </p>
                 </div>
               </div>
@@ -1431,7 +1607,7 @@ function ChildPracticeContent() {
                   <div className="sb-kicker text-[#bf5b49]">Mouth and lips</div>
                   <p className="mt-3 text-sm leading-6 text-[#617873]">
                     {guidance?.mouth_position ||
-                      "Keep your lips relaxed and a little smiley while the sound stays gentle and steady."}
+                      "No sound-specific mouth and lip guidance is available."}
                   </p>
                 </div>
                 <div className="rounded-2xl bg-[#fbf0d2] p-4">
@@ -1467,7 +1643,7 @@ function ChildPracticeContent() {
                   <div className="text-3xl">🌞</div>
                   <div className="sb-kicker mt-2 text-[#a27020]">Your little goal</div>
                   <p className="mt-1 text-sm font-semibold text-[#617873]">
-                    {results[index] ? "You made this win! Ready for the next step?" : "Listen, try, and earn your win."}
+                    {results[index] !== undefined ? "You made this win! Ready for the next step?" : "Listen, try, and earn your win."}
                   </p>
                 </div>
 
@@ -1488,7 +1664,7 @@ function ChildPracticeContent() {
                   <button
                     type="button"
                     onClick={record}
-                    disabled={!recordingSupported || scoring || startingRecording || (!recording && consent.granted !== true)}
+                    disabled={!recordingSupported || scoring || startingRecording || allWordsScored || (!recording && consent.granted !== true)}
                     className="group flex min-w-0 flex-col items-center gap-2 text-center text-[#234d49] disabled:cursor-not-allowed disabled:opacity-50"
                     data-testid="button-record-practice"
                   >
@@ -1527,7 +1703,7 @@ function ChildPracticeContent() {
                     </span>
                     <strong className="text-sm font-extrabold sm:text-base">Next word</strong>
                     <small className="text-[11px] leading-4 text-[#6c8581] sm:text-xs">
-                      {index >= practiceItems.length - 1 ? "Practice complete!" : results[index] ? "Go to the next word" : "Score this word first"}
+                      {index >= practiceItems.length - 1 ? "Practice complete!" : results[index] !== undefined ? "Go to the next word" : "Score this word first"}
                     </small>
                   </button>
                 </div>

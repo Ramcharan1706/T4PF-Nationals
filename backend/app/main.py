@@ -2,12 +2,14 @@ from datetime import date, datetime, timezone, timedelta
 from uuid import UUID, uuid4
 import logging
 import hmac
+import re
 from contextlib import asynccontextmanager
 import threading
 import time
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
 from pathlib import Path
 import sys
 
@@ -21,8 +23,8 @@ if str(_BACKEND_DIR) not in sys.path:
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
 
-from app.auth import current_user, require_roles
-from app.local_auth import create_access_token, decode_access_token, create_realtime_ticket, decode_realtime_ticket, create_scoring_token, decode_scoring_token
+from app.auth import current_user, require_roles, available_roles, resolve_workspace, workspace_profile
+from app.local_auth import create_access_token, create_realtime_ticket, decode_realtime_identity, create_scoring_token, decode_scoring_token
 from app.config import settings
 from app.models import (
     Attempt,
@@ -30,6 +32,7 @@ from app.models import (
     AuditEvent,
     Child,
     ChildUpdate,
+    CareTeamContact, CareTeamContacts, CareTeamLookup,
     ConsentRecord,
     CostUsage,
     Message,
@@ -48,11 +51,12 @@ from app.models import (
     TonguePlacement,
     TonguePlacementUpdate,
     User,
-    LoginRequest, AuthResponse, RegisterRequest,
+    LoginRequest, AuthResponse, RegisterRequest, WorkspaceProfile, WorkspaceSwitch,
 )
 from app.providers.ai import DeterministicAIProvider, GeminiAIProvider
 from app.providers.pronunciation import LocalPronunciationScorer, MockPronunciationScorer
-from app.providers.stt import LocalWhisperProvider, OpenAIWhisperProvider
+from app.providers.stt import LocalWhisperProvider, OpenAIWhisperProvider, SpeechNotDetected
+from app.services.audio import MAX_AUDIO_BYTES, AUDIO_EXTENSIONS, normalized_audio_type, playback_type
 from app.repository import (
     DuplicateUserError,
     OrganizationNotFoundError,
@@ -88,10 +92,21 @@ _rate_limit_buckets: dict[tuple[str, str], list[float]] = {}
 _RATE_LIMITS = {
     "/api/auth/login": (20, 60),
     "/api/auth/register": (10, 300),
+    "/api/care-team/lookup": (20, 60),
     "/api/auth/realtime-ticket": (30, 60),
     "/api/attempts/score-preview": (30, 60),
     "/api/ai-guidance": (20, 60),
 }
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_request, exc):
+    # FastAPI's default error body includes the original input, which can contain
+    # passwords and invitation codes. Only return the field and error message.
+    return JSONResponse(status_code=422, content={"detail": [
+        {"loc": list(issue["loc"]), "msg": issue["msg"], "type": issue["type"]}
+        for issue in exc.errors()
+    ]})
 
 
 @app.exception_handler(Exception)
@@ -153,8 +168,7 @@ app.add_middleware(
 )
 
 api = APIRouter(prefix="/api")
-MAX_AUDIO_BYTES = 5 * 1024 * 1024
-ALLOWED_AUDIO_PREFIXES = ("audio/webm", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4", "audio/aac")
+_speech_slots = threading.BoundedSemaphore(2 if settings.openai_api_key else 1)
 
 
 class RealtimeManager:
@@ -178,11 +192,9 @@ class RealtimeManager:
         for websocket, user in list(self.connections.items()):
             if user.organization_id != organization_id:
                 continue
-            if recipient_user_id and user.id == recipient_user_id:
-                allowed = True
-            elif recipient_user_id and user.id != recipient_user_id:
-                allowed = False
-            elif child_id:
+            if recipient_user_id and user.id != recipient_user_id:
+                continue
+            if child_id:
                 try:
                     child_for_user(child_id, user)
                     allowed = True
@@ -199,6 +211,12 @@ class RealtimeManager:
         for websocket in stale:
             self.disconnect(websocket)
 
+    async def workspace_changed(self, organization_id: UUID, user_ids: list[UUID]) -> None:
+        # Notify accounts that their relationships changed, even after access
+        # was removed. No child details are sent to an unauthorized workspace.
+        for user_id in set(user_ids):
+            await self.broadcast("workspace_changed", {}, organization_id=organization_id, recipient_user_id=user_id)
+
 
 realtime = RealtimeManager()
 whisper_provider = LocalWhisperProvider(settings.whisper_model)
@@ -211,7 +229,7 @@ def child_for_user(child_id: UUID, user: User) -> Child:
         raise HTTPException(404, "Child not found")
     if user.role == Role.therapist and child.therapist_id != user.id:
         raise HTTPException(403, "Child is not assigned to this therapist")
-    if user.role == Role.caregiver and user.id not in child.caregiver_ids:
+    if user.role == Role.caregiver and (user.id not in child.caregiver_ids or child.therapist_id == user.id):
         raise HTTPException(403, "Child is not linked to this caregiver")
     if user.role == Role.child and child.id != user.child_id:
         raise HTTPException(403, "Child is not linked to this profile")
@@ -264,16 +282,19 @@ def validate_plan_targets(targets: list) -> None:
                 )
 
 
-def resolve_caregiver_ids(payload: ChildUpdate, organization_id: UUID) -> list[UUID]:
+def resolve_caregiver_ids(payload: ChildUpdate, organization_id: UUID, therapist_id: UUID) -> list[UUID]:
     caregiver_ids = set(payload.caregiver_ids)
+    eligible_roles = {Role.caregiver, Role.therapist}
     if payload.caregiver_email:
-        caregiver = next((item for item in repository.users_for_organization(organization_id,Role.caregiver) if item.email.casefold() == payload.caregiver_email.strip().casefold()), None)
-        if not caregiver or caregiver.role != Role.caregiver or caregiver.organization_id != organization_id:
-            raise HTTPException(422, "Caregiver email is not a valid member of this organization")
+        caregiver = repository.user_by_email(organization_id, payload.caregiver_email)
+        if not caregiver or caregiver.role not in eligible_roles:
+            raise HTTPException(422, "Caregiver email is not registered in this clinic. Ask them to create or sign in to their account first.")
         caregiver_ids.add(caregiver.id)
+    if therapist_id in caregiver_ids:
+        raise HTTPException(403, "You cannot assign yourself as caregiver of your own caseload. Another treating therapist must assign that relationship.")
     caregivers = [item for cid in caregiver_ids if (item := repository.get_user(cid)) is not None]
-    if len(caregivers) != len(caregiver_ids) or any(item.role != Role.caregiver or item.organization_id != organization_id for item in caregivers):
-        raise HTTPException(422, "Caregivers must be valid members of this organization")
+    if len(caregivers) != len(caregiver_ids) or any(item.role not in eligible_roles or item.organization_id != organization_id for item in caregivers):
+        raise HTTPException(422, "Caregivers must be registered caregiver or therapist accounts within this clinic")
     return list(caregiver_ids)
 
 
@@ -324,13 +345,22 @@ def health() -> dict[str, str | bool]:
     return {"status": "ok", "demo_mode": settings.demo_mode, "database": "memory" if settings.demo_mode else settings.database_backend, "realtime": realtime.enabled}
 
 
+@api.get("/auth/registration-options")
+def registration_options() -> dict[str, bool]:
+    # Never expose the code, even when configured.
+    return {"therapist_invite_required": settings.therapist_invite_required}
+
+
 @api.post("/auth/register", response_model=AuthResponse, status_code=201)
 def register(payload: RegisterRequest) -> AuthResponse:
-    if settings.is_production and payload.role == Role.therapist:
+    if settings.therapist_invite_required and payload.role == Role.therapist:
         invite = settings.therapist_invite_code
         if not invite or not hmac.compare_digest(invite.encode(), (payload.therapist_invite_code or "").encode()):
-            raise HTTPException(403, "A clinic-issued therapist invitation code is required")
-    identifier = payload.username or payload.email.split("@", 1)[0].strip()
+            raise HTTPException(403, "Enter a valid clinic invitation code, or ask your clinic administrator for one.")
+    # A shared email prefix is not a duplicate identity. Allocate a unique
+    # username when the user does not explicitly choose one.
+    prefix = re.sub(r"[^a-z0-9_.-]", "-", payload.email.split("@", 1)[0].lower()).strip("._-")[:48] or "user"
+    identifier = payload.username or f"{prefix}-{uuid4().hex[:12]}"
     try:
         # Registration is anchored to the explicitly seeded clinic. Do not
         # derive it from the first application user: a new database correctly
@@ -367,7 +397,7 @@ def register(payload: RegisterRequest) -> AuthResponse:
     try:
         created = create_user(user, payload.password)
     except DuplicateUserError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=409, detail="That email or username is already registered. Sign in if it is your account, or choose different credentials. Ask your clinic to link an additional caregiver workspace.") from exc
     except OrganizationNotFoundError as exc:
         logger.error("Registration organization disappeared during registration: %s", exc)
         raise HTTPException(status_code=503, detail="Account registration is not configured") from exc
@@ -386,7 +416,7 @@ def register(payload: RegisterRequest) -> AuthResponse:
     except Exception as exc:
         logger.exception("Unexpected user registration failure")
         raise HTTPException(status_code=500, detail="Unable to create account. Please try again.") from exc
-    return AuthResponse(access_token=create_access_token(created), user=created)
+    return AuthResponse(access_token=create_access_token(created), user=WorkspaceProfile(**created.model_dump(), available_roles=[created.role]))
 
 
 @api.post("/auth/login", response_model=AuthResponse)
@@ -397,6 +427,8 @@ def login(payload: LoginRequest) -> AuthResponse:
     identifier = (payload.email or payload.username or "").strip()
     try:
         user = authenticate(identifier, payload.password)
+        if user:
+            roles = available_roles(user)
     except RepositoryUnavailableError as exc:
         logger.exception("Login dependency is unavailable")
         raise HTTPException(status_code=503, detail="Sign in is temporarily unavailable") from exc
@@ -411,13 +443,24 @@ def login(payload: LoginRequest) -> AuthResponse:
         raise HTTPException(status_code=500, detail="Unable to sign in. Please try again.") from exc
     if not user:
         raise HTTPException(status_code=401, detail="Invalid username/email or password")
-    return AuthResponse(access_token=create_access_token(user), user=user)
+    return AuthResponse(access_token=create_access_token(user), user=WorkspaceProfile(**user.model_dump(), available_roles=roles))
 
 
 @api.get("/auth/profile")
 @api.post("/auth/profile")
-def profile(user: User = Depends(current_user)) -> User:
-    return user
+def profile(user: User = Depends(current_user)) -> WorkspaceProfile:
+    return workspace_profile(user)
+
+
+@api.post("/auth/workspace", response_model=AuthResponse)
+def switch_workspace(payload: WorkspaceSwitch, user: User = Depends(current_user)) -> AuthResponse:
+    primary = repository.get_user(user.id)
+    if primary is None:
+        raise HTTPException(403, "Authenticated user is not provisioned")
+    if payload.role not in {Role.therapist, Role.caregiver}:
+        raise HTTPException(403, "This workspace cannot be selected")
+    active = resolve_workspace(primary, payload.role)
+    return AuthResponse(access_token=create_access_token(active), user=workspace_profile(active))
 
 
 @api.post("/auth/realtime-ticket")
@@ -435,7 +478,7 @@ def caseload(user: User = Depends(require_roles(Role.therapist, Role.admin))) ->
 async def create_child(payload: ChildUpdate, user: User = Depends(require_roles(Role.therapist))) -> Child:
     if payload.child_username and any(existing.username and existing.username.casefold() == payload.child_username.strip().casefold() for existing in repository.users()):
         raise HTTPException(409, "That child username is already in use")
-    child = Child(name=payload.name.strip(), age=payload.age, organization_id=user.organization_id, therapist_id=user.id, caregiver_ids=resolve_caregiver_ids(payload, user.organization_id))
+    child = Child(name=payload.name.strip(), age=payload.age, organization_id=user.organization_id, therapist_id=user.id, caregiver_ids=resolve_caregiver_ids(payload, user.organization_id, user.id))
     repository.add_child(child)
     if payload.child_username and payload.child_password:
         # Keep the public username independent from the internal Supabase Auth
@@ -478,6 +521,7 @@ async def create_child(payload: ChildUpdate, user: User = Depends(require_roles(
             logger.exception("Unexpected child account provisioning failure")
             raise HTTPException(500, "Unable to create the child account") from exc
     log(user, "Created child profile", "child", child.id)
+    await realtime.workspace_changed(user.organization_id, child.caregiver_ids)
     await realtime.broadcast("child_changed", {"child_id": str(child.id)}, organization_id=user.organization_id, child_id=child.id)
     return child
 
@@ -485,11 +529,13 @@ async def create_child(payload: ChildUpdate, user: User = Depends(require_roles(
 @api.patch("/children/{child_id}", response_model=Child)
 async def update_child(child_id: UUID, payload: ChildUpdate, user: User = Depends(require_roles(Role.therapist))) -> Child:
     child = child_for_user(child_id, user)
+    prior_caregivers = set(child.caregiver_ids)
     child.name = payload.name.strip()
     child.age = payload.age
-    child.caregiver_ids = resolve_caregiver_ids(payload, user.organization_id)
+    child.caregiver_ids = resolve_caregiver_ids(payload, user.organization_id, user.id)
     repository.update_child(child)
     log(user, "Updated child profile", "child", child.id)
+    await realtime.workspace_changed(user.organization_id, list(prior_caregivers.symmetric_difference(child.caregiver_ids)))
     await realtime.broadcast("child_changed", {"child_id": str(child.id)}, organization_id=user.organization_id, child_id=child.id)
     return child
 
@@ -500,17 +546,54 @@ def get_child(child_id: UUID, user: User = Depends(current_user)) -> Child:
 
 @api.get("/caregivers/me/children")
 def caregiver_children(user: User = Depends(require_roles(Role.caregiver))) -> list[Child]:
-    return [child for child in repository.children_for_caregiver(user.id) if child.active and child.organization_id == user.organization_id]
+    return [child for child in repository.children_for_caregiver(user.id) if child.active and child.organization_id == user.organization_id and child.therapist_id != user.id]
 
 
 @api.get("/therapists", response_model=list[User])
 def list_therapists(user: User = Depends(require_roles(Role.therapist, Role.admin))) -> list[User]:
-    return repository.users_for_organization(user.organization_id,Role.therapist)
+    # Keep the legacy endpoint usable without exposing the clinic directory to
+    # a self-registered therapist. Admins retain organization-wide access.
+    return repository.users_for_organization(user.organization_id, Role.therapist) if user.role == Role.admin else [user]
 
 
 @api.get("/caregivers", response_model=list[User])
 def list_caregivers(user: User = Depends(require_roles(Role.therapist, Role.admin))) -> list[User]:
-    return repository.users_for_organization(user.organization_id,Role.caregiver)
+    if user.role == Role.admin:
+        return [member for member in repository.users_for_organization(user.organization_id)
+                if member.role in {Role.caregiver, Role.therapist}]
+    # Only return contacts already in the therapist's active caseload.
+    linked_ids = {cid for child in repository.children_for_therapist(user.id)
+                  if child.active and child.organization_id == user.organization_id
+                  for cid in child.caregiver_ids}
+    return [member for cid in linked_ids if (member := repository.get_user(cid))
+            and member.organization_id == user.organization_id
+            and member.role in {Role.caregiver, Role.therapist} and member.id != user.id]
+
+
+def contact(member: User) -> CareTeamContact:
+    return CareTeamContact(id=member.id, name=member.name, email=member.email, role=member.role)
+
+
+@api.get("/children/{child_id}/care-team", response_model=CareTeamContacts)
+def care_team(child_id: UUID, user: User = Depends(require_roles(Role.therapist, Role.admin))) -> CareTeamContacts:
+    child = child_for_user(child_id, user)
+    therapist = repository.get_user(child.therapist_id)
+    caregivers = [contact(member) for cid in child.caregiver_ids
+                  if (member := repository.get_user(cid)) and member.organization_id == child.organization_id]
+    return CareTeamContacts(therapist=contact(therapist) if therapist and therapist.organization_id == child.organization_id else None,
+                            caregivers=caregivers)
+
+
+@api.post("/care-team/lookup", response_model=CareTeamContact)
+def lookup_care_team(payload: CareTeamLookup, user: User = Depends(require_roles(Role.therapist, Role.admin))) -> CareTeamContact:
+    child = child_for_user(payload.child_id, user)
+    target = repository.user_by_email(child.organization_id, payload.email)
+    roles = {Role.therapist} if payload.purpose == "therapist" else {Role.caregiver, Role.therapist}
+    if not target or target.role not in roles or target.id == child.therapist_id:
+        raise HTTPException(404, "No eligible account found. Check the exact registered email.")
+    if target.id in child.caregiver_ids:
+        raise HTTPException(409, "This account is already linked as a caregiver." if payload.purpose == "caregiver" else "Remove the caregiver relationship before transferring care to this therapist.")
+    return contact(target)
 
 
 @api.post("/children/{child_id}/transfer-therapist", response_model=Child)
@@ -519,12 +602,15 @@ async def transfer_therapist(child_id: UUID, payload: TherapistTransfer, user: U
     new_therapist = repository.get_user(payload.therapist_id)
     if not new_therapist or new_therapist.role != Role.therapist or new_therapist.organization_id != user.organization_id:
         raise HTTPException(422, "New therapist must be a valid therapist in this organization")
+    if new_therapist.id in child.caregiver_ids:
+        raise HTTPException(422, "Choose a treating therapist who is not a linked caregiver for this child")
     previous_therapist_id = child.therapist_id
     if previous_therapist_id == new_therapist.id:
         return child
     child.therapist_id = new_therapist.id
     repository.update_child(child)
     log(user, "Transferred child to a new therapist", "child_therapist", child.id)
+    await realtime.workspace_changed(user.organization_id, [previous_therapist_id, new_therapist.id])
     await realtime.broadcast(
         "child_changed",
         {"child_id": str(child.id), "therapist_id": str(new_therapist.id), "previous_therapist_id": str(previous_therapist_id)},
@@ -538,12 +624,15 @@ async def transfer_therapist(child_id: UUID, payload: TherapistTransfer, user: U
 async def add_caregiver(child_id: UUID, caregiver_id: UUID, user: User = Depends(require_roles(Role.therapist))) -> Child:
     child = child_for_user(child_id, user)
     caregiver = repository.get_user(caregiver_id)
-    if not caregiver or caregiver.role != Role.caregiver or caregiver.organization_id != user.organization_id:
+    if caregiver_id == user.id:
+        raise HTTPException(403, "You cannot assign yourself as caregiver of your own caseload")
+    if not caregiver or caregiver.role not in {Role.caregiver, Role.therapist} or caregiver.organization_id != user.organization_id:
         raise HTTPException(404, "Caregiver not found in this organization")
     if caregiver_id not in child.caregiver_ids:
         child.caregiver_ids.append(caregiver_id)
         repository.update_child(child)
     log(user, "Assigned caregiver relationship", "caregiver_child", child.id)
+    await realtime.workspace_changed(user.organization_id, [caregiver_id])
     await realtime.broadcast("caregiver_relationship_changed", {"child_id": str(child.id), "caregiver_id": str(caregiver_id), "active": True}, organization_id=user.organization_id, child_id=child.id)
     return child
 
@@ -556,6 +645,7 @@ async def remove_caregiver(child_id: UUID, caregiver_id: UUID, user: User = Depe
     child.caregiver_ids.remove(caregiver_id)
     repository.update_child(child)
     log(user, "Removed caregiver relationship", "caregiver_child", child.id)
+    await realtime.workspace_changed(user.organization_id, [caregiver_id])
     await realtime.broadcast("caregiver_relationship_changed", {"child_id": str(child.id), "caregiver_id": str(caregiver_id), "active": False}, organization_id=user.organization_id, child_id=child.id)
 
 
@@ -600,7 +690,7 @@ async def create_plan(child_id: UUID, payload: PlanUpdate, user: User = Depends(
 @api.patch("/therapy-plans/{plan_id}")
 async def update_plan(plan_id: UUID, payload: PlanUpdate, user: User = Depends(require_roles(Role.therapist))) -> TherapyPlan:
     plan = repository.get_plan(plan_id)
-    if not plan or plan.therapist_id != user.id:
+    if not plan:
         raise HTTPException(404, "Plan not found")
     child = child_for_user(plan.child_id, user)
     validate_plan_targets(payload.targets)
@@ -622,7 +712,7 @@ async def update_plan(plan_id: UUID, payload: PlanUpdate, user: User = Depends(r
 @api.delete("/therapy-plans/{plan_id}", status_code=204)
 async def deactivate_plan(plan_id: UUID, user: User = Depends(require_roles(Role.therapist))) -> None:
     plan = repository.get_plan(plan_id)
-    if not plan or plan.therapist_id != user.id:
+    if not plan:
         raise HTTPException(404, "Plan not found")
     child_for_user(plan.child_id, user)
     repository.deactivate_plan(plan.id)
@@ -636,19 +726,24 @@ async def deactivate_child(child_id: UUID, user: User = Depends(require_roles(Ro
     child.active = False
     repository.update_child(child)
     log(user, "Deactivated child profile", "child", child.id)
+    await realtime.workspace_changed(user.organization_id, [child.therapist_id, *child.caregiver_ids])
     await realtime.broadcast("child_changed", {"child_id": str(child.id), "active": False}, organization_id=user.organization_id, child_id=child.id)
 
 
 @api.get("/therapy-plans")
 def list_plans(user: User = Depends(require_roles(Role.therapist, Role.admin))) -> list[TherapyPlan]:
-    if user.role == Role.admin:
-        return [plan for child in repository.children_for_organization(user.organization_id) for plan in repository.plans_for_child(child.id)]
-    return repository.plans_for_therapist(user.id)
+    # Child assignment is the source of authorization, not the historical
+    # author ID on a plan. A transfer immediately revokes the former therapist
+    # and lets the new therapist continue the existing care plan.
+    children = repository.children_for_organization(user.organization_id) if user.role == Role.admin else repository.children_for_therapist(user.id)
+    return [plan for child in children if child.active and child.organization_id == user.organization_id
+            for plan in repository.plans_for_child(child.id)]
 
 
 @api.post("/sessions", response_model=Session)
 async def create_session(child_id: UUID, user: User = Depends(require_roles(Role.child, Role.caregiver))) -> Session:
     child_for_user(child_id, user)
+    active_plan_for(child_id)
     session = Session(child_id=child_id)
     repository.add_session(session)
     log(user, "Started practice session", "session", session.id)
@@ -689,9 +784,11 @@ async def complete_session(session_id: UUID, user: User = Depends(require_roles(
 
 
 @api.get("/children/{child_id}/attempts")
-def attempts(child_id: UUID, user: User = Depends(current_user)) -> list[Attempt]:
+def attempts(child_id: UUID, user: User = Depends(current_user)) -> list[dict]:
     child_for_user(child_id, user)
-    return [a.model_copy(update={"audio_path": None}) for a in sorted(repository.attempts_for_child(child_id), key=lambda a: a.created_at)]
+    permitted = settings.demo_mode or recording_allowed(repository.consents_for_child(child_id))
+    return [{**a.model_dump(mode="json"), "audio_path": None, "audio_available": bool(a.audio_path and permitted)}
+            for a in sorted(repository.attempts_for_child(child_id), key=lambda a: a.created_at)]
 
 
 @api.post("/attempts")
@@ -933,7 +1030,7 @@ def tongue_placement_guidance(target_sound: str | None = None, user: User = Depe
 
 
 @api.post("/tongue-placement-guidance", response_model=TonguePlacement, status_code=201)
-async def create_tongue_placement(payload: TonguePlacementUpdate, user: User = Depends(require_roles(Role.therapist))) -> TonguePlacement:
+async def create_tongue_placement(payload: TonguePlacementUpdate, user: User = Depends(require_roles(Role.admin))) -> TonguePlacement:
     placement = TonguePlacement(**payload.model_dump())
     repository.add_tongue_placement(placement)
     log(user, "Created tongue placement guidance", "tongue_placement", placement.id)
@@ -942,7 +1039,7 @@ async def create_tongue_placement(payload: TonguePlacementUpdate, user: User = D
 
 
 @api.patch("/tongue-placement-guidance/{guidance_id}", response_model=TonguePlacement)
-async def update_tongue_placement(guidance_id: UUID, payload: TonguePlacementUpdate, user: User = Depends(require_roles(Role.therapist))) -> TonguePlacement:
+async def update_tongue_placement(guidance_id: UUID, payload: TonguePlacementUpdate, user: User = Depends(require_roles(Role.admin))) -> TonguePlacement:
     placement = next((item for item in repository.tongue_placements() if item.id == guidance_id), None)
     if not placement:
         raise HTTPException(404, "Tongue placement guidance not found")
@@ -1005,7 +1102,8 @@ async def score_preview(
         raise HTTPException(422, "Target sound is required")
     if audio is None:
         raise HTTPException(400, "Audio recording is required")
-    if not audio.content_type or audio.content_type.lower().split(";", 1)[0].strip() not in ALLOWED_AUDIO_PREFIXES:
+    media_type = normalized_audio_type(audio.content_type)
+    if media_type not in AUDIO_EXTENSIONS:
         raise HTTPException(415, "Unsupported audio format")
     audio_bytes = await audio.read(MAX_AUDIO_BYTES + 1)
     if len(audio_bytes) > MAX_AUDIO_BYTES:
@@ -1015,12 +1113,14 @@ async def score_preview(
     # This is a transcript-based practice heuristic, not a clinically validated
     # acoustic phoneme assessment. Never accept a client transcript as evidence.
     scorer = MockPronunciationScorer() if settings.demo_mode else LocalPronunciationScorer()
+    if not _speech_slots.acquire(blocking=False):
+        raise HTTPException(429, "Speech service is busy. Please try again in a moment.")
     try:
         if settings.demo_mode:
             transcription = "development transcript"
         else:
             if hosted_whisper_provider:
-                transcription = await hosted_whisper_provider.transcribe(audio_bytes, audio.content_type or "audio/webm")
+                transcription = await hosted_whisper_provider.transcribe(audio_bytes, media_type)
             else:
                 transcription = await whisper_provider.transcribe(audio_bytes)
 
@@ -1031,15 +1131,20 @@ async def score_preview(
             transcription=transcription,
             content_type=audio.content_type,
         )
+    except SpeechNotDetected as exc:
+        raise HTTPException(422, "No speech was recognized. Speak clearly and try again.") from exc
     except Exception as exc:
         if isinstance(exc, HTTPException):
             raise
         logger.exception("Pronunciation scoring failed for child %s", child_id)
         raise HTTPException(503, "Pronunciation scoring is temporarily unavailable. Please try again.") from exc
+    finally:
+        _speech_slots.release()
+    child_for_user(child_id, user)
     require_recording_consent(child_id)
-    stored_name = f"{child_id}/{session.id if session else uuid4()}/{uuid4()}.audio"
+    stored_name = f"{child_id}/{session.id if session else uuid4()}/{uuid4()}.{AUDIO_EXTENSIONS[media_type]}"
     try:
-        stored_path = await run_in_threadpool(repository.store_audio, stored_name, audio_bytes, audio.content_type or "application/octet-stream")
+        stored_path = await run_in_threadpool(repository.store_audio, stored_name, audio_bytes, media_type)
     except (RepositoryError, RuntimeError) as exc:
         raise HTTPException(503, "Audio storage is unavailable") from exc
     token = create_scoring_token(actor_id=user.id, child_id=child_id, session_id=session.id if session else uuid4(), word=word.strip(), target_sound=target_sound.strip(), score=result.overall_score, transcription=transcription, provider=result.provider, audio_path=stored_path, word_position=word_position.strip())
@@ -1047,7 +1152,7 @@ async def score_preview(
 
 
 @api.get("/attempts/{attempt_id}/audio")
-def attempt_audio(attempt_id: UUID, user: User = Depends(current_user)) -> FileResponse:
+def attempt_audio(attempt_id: UUID, user: User = Depends(current_user)) -> Response:
     attempt = repository.get_attempt(attempt_id)
     if not attempt:
         raise HTTPException(404, "Attempt not found")
@@ -1055,22 +1160,22 @@ def attempt_audio(attempt_id: UUID, user: User = Depends(current_user)) -> FileR
     require_recording_consent(attempt.child_id)
     if not attempt.audio_path:
         raise HTTPException(404, "Audio is not available")
-    signed_url = None
     try:
-        signed_url = repository.signed_audio_url(attempt.audio_path)
-    except RepositoryUnavailableError as exc:
-        logger.exception("Audio signing service is unavailable")
+        recorded = repository.read_audio(attempt.audio_path)
+    except (RepositoryError, OSError) as exc:
+        logger.exception("Audio download failed")
         raise HTTPException(503, "Audio storage is temporarily unavailable") from exc
-    except RepositoryError as exc:
-        logger.exception("Audio signing failed")
-        raise HTTPException(503, "Audio is temporarily unavailable") from exc
-    if signed_url:
-        return RedirectResponse(signed_url)
-    root = Path(settings.audio_storage_path or (Path(__file__).resolve().parents[1] / "data" / "audio")).resolve()
-    path = Path(attempt.audio_path).resolve()
-    if root not in path.parents or not path.is_file():
+    if not recorded:
         raise HTTPException(404, "Audio is not available")
-    return FileResponse(path, media_type="application/octet-stream", filename=f"{attempt_id}.audio")
+    data, content_type = recorded
+    media_type = playback_type(data, content_type)
+    if not data or not media_type or len(data) > MAX_AUDIO_BYTES:
+        raise HTTPException(415, "This recording cannot be played")
+    # The care relationship/consent can change while storage is responding.
+    child_for_user(attempt.child_id, user)
+    require_recording_consent(attempt.child_id)
+    log(user, "Accessed practice recording", "attempt", attempt.id)
+    return Response(data, media_type=media_type, headers={"Cache-Control": "private, no-store", "Content-Disposition": "inline"})
 
 
 @api.post("/ai-guidance")
@@ -1116,12 +1221,17 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         return
     ticket = websocket.query_params.get("ticket", "")
     try:
-        user_id = decode_realtime_ticket(ticket)
+        user_id, role = decode_realtime_identity(ticket)
     except ValueError:
         await websocket.close(code=1008)
         return
     user = await run_in_threadpool(repository.get_user, user_id)
     if not user:
+        await websocket.close(code=1008)
+        return
+    try:
+        user = await run_in_threadpool(resolve_workspace, user, role)
+    except (HTTPException, RepositoryError):
         await websocket.close(code=1008)
         return
     await realtime.connect(websocket, user)

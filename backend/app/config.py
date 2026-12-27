@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     database_url: str | None = None
     direct_database_url: str | None = None
     database_pool_size: int = 5
+    # Open registration is intended for synthetic/demo accounts. Clinics can opt into an invitation gate.
+    therapist_invite_required: bool = False
     therapist_invite_code: str | None = None
     local_db_path: str | None = None
     audio_storage_path: str | None = None
@@ -70,6 +72,8 @@ class Settings(BaseSettings):
         backend = self.database_backend.casefold()
         if backend not in {"sqlite", "supabase", "neon", "memory"}:
             raise RuntimeError("DATABASE_BACKEND must be sqlite, supabase, neon, or memory")
+        if self.therapist_invite_required and not self.therapist_invite_code:
+            raise RuntimeError("THERAPIST_INVITE_CODE must be configured when THERAPIST_INVITE_REQUIRED is true")
         if self.is_production and self.demo_mode:
             raise RuntimeError("DEMO_MODE must be false in production")
         if self.is_production and (len(self.jwt_secret) < 32 or self.jwt_secret.startswith("sound-buddy-")):

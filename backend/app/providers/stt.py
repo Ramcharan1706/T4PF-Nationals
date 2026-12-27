@@ -5,6 +5,12 @@ from pathlib import Path
 
 import httpx
 
+from app.services.audio import AUDIO_EXTENSIONS, normalized_audio_type
+
+
+class SpeechNotDetected(ValueError):
+    """A valid audio container contained no recognizable speech."""
+
 
 class LocalWhisperProvider:
     """Local Whisper transcription through faster-whisper."""
@@ -42,7 +48,7 @@ class LocalWhisperProvider:
         try:
             transcript = await asyncio.to_thread(self._transcribe_file, path)
             if not transcript:
-                raise RuntimeError("Whisper returned an empty transcript")
+                raise SpeechNotDetected("No speech was recognized. Speak clearly and try again.")
             return transcript[:500]
         finally:
             Path(path).unlink(missing_ok=True)
@@ -58,14 +64,17 @@ class OpenAIWhisperProvider:
     async def transcribe(self, audio_bytes: bytes, content_type: str = "audio/webm") -> str:
         if not audio_bytes:
             raise ValueError("Audio recording is required")
-        extension = "webm" if "webm" in content_type else "ogg" if "ogg" in content_type else "wav"
+        media_type = normalized_audio_type(content_type)
+        extension = AUDIO_EXTENSIONS.get(media_type)
+        if extension is None:
+            raise ValueError("Unsupported audio format")
         try:
             async with httpx.AsyncClient(timeout=45) as client:
                 response = await client.post(
                     "https://api.openai.com/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {self.api_key}"},
                     data={"model": self.model, "response_format": "json"},
-                    files={"file": (f"recording.{extension}", audio_bytes, content_type)},
+                    files={"file": (f"recording.{extension}", audio_bytes, media_type)},
                 )
         except httpx.RequestError as exc:
             raise RuntimeError("Hosted speech service is unavailable") from exc
@@ -73,5 +82,5 @@ class OpenAIWhisperProvider:
             raise RuntimeError("Hosted speech service rejected the recording")
         transcript = response.json().get("text", "").strip()
         if not transcript:
-            raise RuntimeError("Hosted speech service returned an empty transcript")
+            raise SpeechNotDetected("No speech was recognized. Speak clearly and try again.")
         return transcript[:500]

@@ -137,7 +137,7 @@ def test_session_lifecycle_is_restricted_to_practice_roles():
     assert attempt.status_code == 200
 
     # All five words in Maya's active plan must be scored before completion.
-    for word in ["sock", "soap", "snake", "soup"]:
+    for word in ["sock", "soap", "snake", "sand"]:
         response = client.post("/api/attempts", json={
             "child_id": MAYA_ID, "session_id": session_id, "word": word,
             "target_sound": "/s/", "word_position": "Initial", "score": 80,
@@ -281,7 +281,7 @@ def test_child_account_can_login_after_provisioning():
 
 def test_child_crud_rejects_invalid_caregiver_and_non_therapist():
     invalid = client.post("/api/children", json={"name": "Invalid Learner", "age": 6, "caregiver_ids": [THERAPIST_ID]}, headers={"X-Demo-Role": "therapist"})
-    assert invalid.status_code == 422
+    assert invalid.status_code == 403
     forbidden = client.post("/api/children", json={"name": "Nope", "age": 8, "caregiver_ids": []}, headers={"X-Demo-Role": "caregiver"})
     assert forbidden.status_code == 403
 
@@ -308,11 +308,12 @@ def test_therapist_and_caregiver_directories_are_scoped_to_org_and_role():
     therapists = client.get("/api/therapists", headers={"X-Demo-Role": "therapist"})
     assert therapists.status_code == 200
     assert all(item["role"] == "therapist" for item in therapists.json())
-    assert any(item["id"] == OTHER_THERAPIST_ID for item in therapists.json())
+    assert [item["id"] for item in therapists.json()] == [THERAPIST_ID]
 
     caregivers = client.get("/api/caregivers", headers={"X-Demo-Role": "therapist"})
     assert caregivers.status_code == 200
-    assert all(item["role"] == "caregiver" for item in caregivers.json())
+    assert all(item["role"] in {"caregiver", "therapist"} for item in caregivers.json())
+    assert all(item["id"] != THERAPIST_ID for item in caregivers.json())
 
     forbidden = client.get("/api/therapists", headers={"X-Demo-Role": "caregiver"})
     assert forbidden.status_code == 403

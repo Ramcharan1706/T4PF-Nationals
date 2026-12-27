@@ -1,6 +1,7 @@
+import re
 from datetime import date, datetime, timezone
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
@@ -70,8 +71,15 @@ class RegisterRequest(BaseModel):
     @classmethod
     def validate_email_shape(cls, value: str) -> str:
         local, separator, domain = value.partition("@")
-        if not separator or not local or "." not in domain or domain.startswith(".") or domain.endswith("."):
+        if not separator or not local or "@" in domain or any(char.isspace() for char in value) or "." not in domain or domain.startswith(".") or domain.endswith("."):
             raise ValueError("A valid email address is required")
+        return value
+
+    @field_validator("username")
+    @classmethod
+    def validate_username_shape(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{3,80}", value):
+            raise ValueError("Username can contain only letters, numbers, dots, underscores and hyphens")
         return value
 
     @model_validator(mode="after")
@@ -81,10 +89,36 @@ class RegisterRequest(BaseModel):
         return self
 
 
+class CareTeamContact(BaseModel):
+    id: UUID
+    name: str
+    email: str
+    role: Role
+
+
+class CareTeamLookup(BaseModel):
+    child_id: UUID
+    email: str = Field(min_length=3, max_length=320)
+    purpose: Literal["caregiver", "therapist"]
+
+
+class CareTeamContacts(BaseModel):
+    therapist: CareTeamContact | None = None
+    caregivers: list[CareTeamContact] = Field(default_factory=list)
+
+
+class WorkspaceProfile(User):
+    available_roles: list[Role] = Field(default_factory=list)
+
+
+class WorkspaceSwitch(BaseModel):
+    role: Role
+
+
 class AuthResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
-    user: User
+    user: WorkspaceProfile
 
 
 class Child(BaseModel):

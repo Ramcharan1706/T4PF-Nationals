@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useState } from "react";
-import { Link, useLocation } from "wouter";
-import { loadLiveContext, getLiveProfile } from "@/lib/live-store";
-import { clearSession, getAccessToken, loadProfile, roleDestination, type Role } from "@/lib/api";
+import { Link } from "wouter";
+import { loadLiveContext, clearLiveContext } from "@/lib/live-store";
+import { ApiError, clearSession, getAccessToken, loadProfile, roleDestination, type Role, type UserProfile } from "@/lib/api";
 import { startRealtime } from "@/lib/realtime";
 
 const allowed: Record<string, Role[]> = {
@@ -11,63 +11,47 @@ const allowed: Record<string, Role[]> = {
 };
 
 export function RoleGuard({ role, children }: { role: keyof typeof allowed; children: ReactNode }) {
-  const [location, setLocation] = useLocation();
-  const [profile, setProfile] = useState(getLiveProfile());
-  const [loading, setLoading] = useState(!profile);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const ok = !!profile && allowed[role].includes(profile.role);
+  const [retry, setRetry] = useState(0);
+  const signIn = () => { clearSession(); clearLiveContext(); window.location.replace("/login"); };
 
   useEffect(() => {
     let active = true;
     let stopRealtime: (() => void) | undefined;
-    const token = getAccessToken();
-    if (!token) {
-      clearSession();
-      if (active) setError("Please sign in again.");
-      if (active) setLoading(false);
-      window.location.replace("/login");
-      return;
-    }
-
+    setLoading(true); setError(""); setProfile(null);
+    if (!getAccessToken()) { signIn(); return; }
     (async () => {
       try {
         const loaded = await loadProfile(true);
         if (!active) return;
+        if (!allowed[role].includes(loaded.role)) { window.location.replace(roleDestination(loaded.role)); return; }
         await loadLiveContext(loaded);
         if (!active) return;
         setProfile(loaded);
-
-        if (loaded.role && !allowed[role].includes(loaded.role)) {
-          const destination = roleDestination(loaded.role);
-          if (window.location.pathname !== destination) {
-            window.location.replace(destination);
-          }
-          return;
-        }
-
-        if (active) stopRealtime = startRealtime();
+        stopRealtime = startRealtime();
       } catch (err) {
         if (!active) return;
-        clearSession();
-        if (active) setError(err instanceof Error ? err.message : "Unable to load your account.");
-        window.location.replace("/login");
-      } finally {
-        if (active) setLoading(false);
-      }
+        if (err instanceof ApiError && err.status === 401) { signIn(); return; }
+        clearLiveContext();
+        setError(err instanceof Error ? err.message : "Unable to load your account.");
+      } finally { if (active) setLoading(false); }
     })();
     return () => { active = false; stopRealtime?.(); };
-  }, [location]);
+  }, [role, retry]);
 
   useEffect(() => {
-    if (!loading && profile && !ok && !error && location !== "/login") {
-      const destination = roleDestination(profile.role);
-      if (window.location.pathname !== destination) {
-        window.location.replace(destination);
+    const refresh = (event: Event) => {
+      if ((event as CustomEvent).detail?.type === "workspace_changed") {
+        setLoading(true); setRetry(n => n+1);
       }
-    }
-  }, [loading, ok, error, location, profile]);
+    };
+    window.addEventListener("sound-buddy-realtime", refresh);
+    return () => window.removeEventListener("sound-buddy-realtime", refresh);
+  }, []);
 
-  if (loading) return <div className="sb-page grid min-h-dvh place-items-center p-6"><div className="sb-card p-8 text-center"><div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-[#d8634f] border-t-transparent" /><p className="mt-4 text-sm text-[hsl(var(--muted-foreground))]">Loading your care workspace…</p></div></div>;
-  if (error || !ok) return <div className="sb-page grid min-h-dvh place-items-center p-6"><div className="sb-card max-w-md p-8 text-center"><h1 className="sb-display text-3xl font-semibold">That workspace is restricted.</h1><p className="mt-3 text-sm leading-6 text-[hsl(var(--muted-foreground))]">{error || "Your account does not have access to this area."}</p><button onClick={() => { clearSession(); setLocation("/login"); }} className="sb-button sb-button-primary mt-6">Sign in</button><Link href="/" className="ml-2 sb-button sb-button-outline">Home</Link></div></div>;
+  if (loading) return <div className="sb-page grid min-h-dvh place-items-center p-6"><div className="sb-card p-8 text-center"><div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-[#d8634f] border-t-transparent" /><p role="status" className="mt-4 text-sm">Loading your care workspace…</p></div></div>;
+  if (error || !profile || !allowed[role].includes(profile.role)) return <div className="sb-page grid min-h-dvh place-items-center p-6"><div className="sb-card max-w-md p-8 text-center"><h1 className="sb-display text-3xl font-semibold">Unable to open this workspace.</h1><p role="alert" className="mt-3 text-sm leading-6">{error || "Your account does not have access to this area."}</p><div className="mt-6 flex flex-wrap justify-center gap-2"><button onClick={() => setRetry(n => n+1)} className="sb-button sb-button-primary">Retry</button><button onClick={signIn} className="sb-button sb-button-outline">Sign in again</button><Link href="/" className="sb-button sb-button-outline">Home</Link></div></div></div>;
   return children;
 }

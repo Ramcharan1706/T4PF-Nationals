@@ -1,23 +1,7 @@
-import { Card, CardContent } from '@/components/ui/card';
-import { AlertCircle } from 'lucide-react';
+import { Link } from "wouter";
+import { getStoredProfile, roleDestination } from "@/lib/api";
 
 export default function NotFound() {
-  return (
-    <div className="min-h-screen w-full flex items-center justify-center bg-gray-50">
-      <Card className="w-full max-w-md mx-4">
-        <CardContent className="pt-6">
-          <div className="flex mb-4 gap-2">
-            <AlertCircle className="h-8 w-8 text-red-500" />
-            <h1 className="text-2xl font-bold text-gray-900">
-              404 Page Not Found
-            </h1>
-          </div>
-
-          <p className="mt-4 text-sm text-gray-600">
-            Did you forget to add the page to the router?
-          </p>
-        </CardContent>
-      </Card>
-    </div>
-  );
+  const profile = getStoredProfile();
+  return <main className="sb-page grid min-h-dvh place-items-center p-6"><div className="sb-card max-w-md p-8 text-center"><h1 className="sb-display text-3xl font-semibold">Page not found</h1><p className="mt-3 text-sm">This link may be outdated. Return to your workspace or the homepage.</p><div className="mt-6 flex flex-wrap justify-center gap-2"><Link href={profile ? roleDestination(profile.role) : "/login"} className="sb-button sb-button-primary">{profile ? "Open workspace" : "Sign in"}</Link><Link href="/" className="sb-button sb-button-outline">Home</Link></div></div></main>;
 }

@@ -47,3 +47,11 @@ def test_neon_requires_tls():
 
 def test_neon_accepts_valid_database_url():
     production_settings(database_backend="neon", database_url="postgresql://app:password@pooler.example.test/app?sslmode=require").validate_runtime()
+
+
+def test_optional_therapist_invite_configuration():
+    assert production_settings(therapist_invite_required=False,therapist_invite_code=None).therapist_invite_required is False
+    production_settings(therapist_invite_required=False,therapist_invite_code=None).validate_runtime()
+    with pytest.raises(RuntimeError,match="THERAPIST_INVITE_CODE"):
+        production_settings(therapist_invite_required=True,therapist_invite_code=None).validate_runtime()
+    production_settings(therapist_invite_required=True,therapist_invite_code="example").validate_runtime()

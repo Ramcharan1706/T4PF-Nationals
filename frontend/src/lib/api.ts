@@ -1,3 +1,5 @@
+import { errorMessage } from "./api-errors";
+
 const configuredApiBase = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
 // Local Vite development uses the configured proxy. Production builds must
 // receive an explicit backend origin and must never fall back to Vercel /api.
@@ -8,14 +10,23 @@ if (API_BASE === null) {
 }
 
 export type Role = "therapist" | "caregiver" | "child" | "admin";
-export type UserProfile = { id: string; name: string; email: string; role: Role; organization_id: string; child_id?: string | null };
+export type UserProfile = { id: string; name: string; email: string; username?: string | null; role: Role; organization_id: string; child_id?: string | null; available_roles?: Role[] };
+export class ApiError extends Error {
+  constructor(public readonly status: number, message: string) { super(message); this.name = "ApiError"; }
+}
+
+async function request(url: string, options: RequestInit): Promise<Response> {
+  try { return await fetch(url, options); }
+  catch { throw new ApiError(0, "Cannot reach Sound Buddy. Check your connection and try again."); }
+}
+
 export type AuthSession = { access_token: string; token_type: string; user: UserProfile };
 
 const ACCESS_KEY = "sound-buddy-access-token";
 const PROFILE_KEY = "sound-buddy-profile";
 
 export async function signIn(email: string, password: string): Promise<UserProfile> {
-  const response = await fetch(`${API_BASE}/api/auth/login`, {
+  const response = await request(`${API_BASE}/api/auth/login`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -24,7 +35,7 @@ export async function signIn(email: string, password: string): Promise<UserProfi
     body: JSON.stringify({ email, password }),
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.detail || "Unable to sign in");
+  if (!response.ok) throw new ApiError(response.status, errorMessage(body, "Unable to sign in"));
   const session = body as AuthSession;
   sessionStorage.setItem(ACCESS_KEY, session.access_token);
   sessionStorage.setItem(PROFILE_KEY, JSON.stringify(session.user));
@@ -32,8 +43,15 @@ export async function signIn(email: string, password: string): Promise<UserProfi
   return session.user;
 }
 
+export async function getRegistrationOptions(): Promise<{ therapist_invite_required: boolean }> {
+  const response = await request(`${API_BASE}/api/auth/registration-options`, { headers: { "ngrok-skip-browser-warning": "true" } });
+  const body = await response.json().catch(() => null);
+  if (!response.ok || typeof body?.therapist_invite_required !== "boolean") throw new ApiError(response.status, "Registration options are temporarily unavailable.");
+  return body;
+}
+
 export async function signUp({ name, email, password, role, username, therapistInviteCode }: { name: string; email: string; password: string; role: Role; username?: string; therapistInviteCode?: string }): Promise<UserProfile> {
-  const response = await fetch(`${API_BASE}/api/auth/register`, {
+  const response = await request(`${API_BASE}/api/auth/register`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -42,8 +60,21 @@ export async function signUp({ name, email, password, role, username, therapistI
     body: JSON.stringify({ name, email, password, role, username, therapist_invite_code: therapistInviteCode }),
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.detail || "Unable to create account");
+  if (!response.ok) {
+    const message = errorMessage(body, "Unable to create account");
+    throw new ApiError(response.status, response.status === 409
+      ? "That email or username is already registered. If this is your account, sign in instead; otherwise choose a different email or username. Your clinic can link an existing therapist account as a caregiver."
+      : message);
+  }
   const session = body as AuthSession;
+  sessionStorage.setItem(ACCESS_KEY, session.access_token);
+  sessionStorage.setItem(PROFILE_KEY, JSON.stringify(session.user));
+  window.dispatchEvent(new Event("sound-buddy-auth-change"));
+  return session.user;
+}
+
+export async function switchWorkspace(role: "therapist" | "caregiver"): Promise<UserProfile> {
+  const session = await apiFetch<AuthSession>("/api/auth/workspace", { method: "POST", body: JSON.stringify({ role }) });
   sessionStorage.setItem(ACCESS_KEY, session.access_token);
   sessionStorage.setItem(PROFILE_KEY, JSON.stringify(session.user));
   window.dispatchEvent(new Event("sound-buddy-auth-change"));
@@ -71,25 +102,42 @@ export async function loadProfile(force = false): Promise<UserProfile> {
   return profile;
 }
 
-export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function authenticatedResponse(path: string, options: RequestInit = {}): Promise<Response> {
   const token = getAccessToken();
-  if (!token) throw new Error("Please sign in again.");
+  if (!token) throw new ApiError(401, "Please sign in again.");
   const headers = new Headers(options.headers);
   if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   headers.set("ngrok-skip-browser-warning", "true");
   headers.set("Authorization", `Bearer ${token}`);
-  const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const response = await request(`${API_BASE}${path}`, { ...options, headers });
   if (response.status === 401) {
-    clearSession();
-    throw new Error("Your session has expired. Please sign in again.");
+    if (getAccessToken() === token) clearSession();
+    throw new ApiError(401, "Your session has expired. Please sign in again.");
   }
   if (!response.ok) {
-    let message = `Request failed (${response.status})`;
-    try { const body = await response.json() as { detail?: string }; if (body.detail) message = body.detail; } catch { /* ignore */ }
-    throw new Error(message);
+    const body: unknown = await response.json().catch(() => null);
+    throw new ApiError(response.status, errorMessage(body, `Request failed (${response.status}). Please try again.`));
   }
+  return response;
+}
+
+export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await authenticatedResponse(path, options);
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
+}
+
+export async function apiFetchAudio(attemptId: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await authenticatedResponse(`/api/attempts/${encodeURIComponent(attemptId)}/audio`, {
+    signal, cache: "no-store", redirect: "error",
+  });
+  const type = (response.headers.get("content-type") || "").split(";")[0];
+  if (!["audio/webm", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4", "audio/aac"].includes(type)) {
+    throw new ApiError(415, "This recording cannot be played.");
+  }
+  const blob = await response.blob();
+  if (!blob.size || blob.size > 5 * 1024 * 1024) throw new ApiError(415, "This recording cannot be played.");
+  return blob;
 }
 
 export async function apiFetchForm<T>(path: string, formData: FormData): Promise<T> {

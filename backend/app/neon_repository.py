@@ -155,6 +155,10 @@ class NeonRepository(Repository):
             return self._users("u.organization_id=%s", (organization_id,))
         return self._users("u.organization_id=%s AND u.role=%s", (organization_id,role.value))
 
+    def user_by_email(self, organization_id, email):
+        rows = self._users("u.organization_id=%s AND lower(u.email)=lower(%s)", (organization_id, email.strip()))
+        return rows[0] if rows else None
+
     def get_user(self, user_id):
         rows = self._users("u.id=%s", (user_id,))
         return rows[0] if rows else None
@@ -241,8 +245,8 @@ class NeonRepository(Repository):
         conn.execute("DELETE FROM public.caregiver_child WHERE child_id=%s", (child.id,))
         for caregiver_id in set(child.caregiver_ids):
             result = conn.execute("""INSERT INTO public.caregiver_child(child_id,caregiver_id)
-                SELECT %s,id FROM public.users WHERE id=%s AND organization_id=%s AND role='caregiver'""",
-                (child.id, caregiver_id, child.organization_id))
+                SELECT %s,id FROM public.users WHERE id=%s AND organization_id=%s AND role IN ('caregiver', 'therapist') AND id <> %s""",
+                (child.id, caregiver_id, child.organization_id, child.therapist_id))
             if result.rowcount != 1:
                 raise RepositoryConflictError("The caregiver is no longer available")
 
@@ -392,7 +396,8 @@ class NeonRepository(Repository):
             actor = conn.execute("SELECT role,organization_id FROM public.users WHERE id=%s", (audit.actor_user_id,)).fetchone()
             linked = conn.execute("SELECT user_id FROM public.children WHERE id=%s", (child.id,)).fetchone()
             if not actor or actor["organization_id"] != fresh.organization_id or not (
-                actor["role"] == "caregiver" and audit.actor_user_id in fresh.caregiver_ids
+                actor["role"] in {"caregiver", "therapist"} and audit.actor_user_id in fresh.caregiver_ids
+                and fresh.therapist_id != audit.actor_user_id
                 or actor["role"] == "child" and linked["user_id"] == audit.actor_user_id
             ):
                 raise RepositoryConflictError("Care-circle access changed")
@@ -450,3 +455,6 @@ class NeonRepository(Repository):
 
     def signed_audio_url(self, object_name):
         return self.gateway.signed_audio_url(object_name)
+
+    def read_audio(self, object_name):
+        return self.gateway.read_audio(object_name)

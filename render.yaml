@@ -12,14 +12,15 @@ services:
         value: production
       - key: PYTHON_VERSION
         value: 3.12.8
-      # Switch to neon only after initializing and verifying the database.
+      # Choose neon or supabase in the dashboard; never change the active database on a Blueprint sync.
       - key: DATABASE_BACKEND
-        value: supabase
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: DATABASE_POOL_SIZE
         value: "5"
-      - key: THERAPIST_INVITE_CODE
+      # Set false for synthetic demos; true and a code for a private clinic.
+      - key: THERAPIST_INVITE_REQUIRED
         sync: false
       - key: DEMO_MODE
         value: "false"
